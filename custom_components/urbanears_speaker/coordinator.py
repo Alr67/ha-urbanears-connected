@@ -207,6 +207,7 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             eq_bands=(),
         )
         self.presets: dict[int, dict[str, Any]] = {}
+        self.selected_preset_slot: int = 0
         self.peers: list[dict[str, Any]] = []
         self.uptime_seconds: int | None = None
         self.last_restart: datetime | None = None

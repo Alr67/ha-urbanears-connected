@@ -149,8 +149,8 @@ async def test_media_player_controls_eq_and_browsing(hass, config_entry, coordin
 
 
 async def test_numbers_bass_treble_and_led(hass, config_entry, coordinator, fake_speaker):
-    """Bass & Treble sliders auto-select My EQ; LED brightness writes OEM node."""
-    # Start on Rock preset to verify Bass slider auto-switches to My EQ.
+    """Bass & Treble sliders are available only when My EQ is active; LED is always available."""
+    # Start on Rock preset -> Bass/Treble unavailable, LED stays available.
     fake_speaker.nodes[f"netRemote.{NODE_EQ_PRESET}"] = 4
     await coordinator.async_refresh()
 
@@ -158,10 +158,15 @@ async def test_numbers_bass_treble_and_led(hass, config_entry, coordinator, fake
     await setup_numbers(hass, config_entry, entities.extend)
     by_key = {e._attr_translation_key: e for e in entities}
     assert set(by_key) == {"bass", "treble", "led_brightness"}
+    assert by_key["bass"].available is False
+    assert by_key["treble"].available is False
+    assert by_key["led_brightness"].available is True
 
     await by_key["bass"].async_set_native_value(4)
     assert fake_speaker.nodes[f"netRemote.{NODE_EQ_PRESET}"] == 0  # My EQ
     assert fake_speaker.nodes["netRemote.sys.audio.eqCustom.param0"] == 4
+    assert by_key["bass"].available is True
+    assert by_key["treble"].available is True
 
     await by_key["treble"].async_set_native_value(-2)
     assert fake_speaker.nodes["netRemote.sys.audio.eqCustom.param1"] == -2
@@ -175,7 +180,12 @@ async def test_selects_switch_buttons_text_and_sensors(hass, config_entry, coord
     selects = []
     await setup_selects(hass, config_entry, selects.extend)
     sel_by_key = {e._attr_translation_key: e for e in selects}
-    assert set(sel_by_key) == {"equalizer", "preset"}
+    assert set(sel_by_key) == {"equalizer", "preset", "preset_slot"}
+    assert len(sel_by_key["preset_slot"].options) == 7
+    assert sel_by_key["preset_slot"].options[3] == "4: Empty"
+    await sel_by_key["preset_slot"].async_select_option("4: Empty")
+    assert coordinator.selected_preset_slot == 3
+
     await sel_by_key["equalizer"].async_select_option("Jazz")
     assert fake_speaker.nodes[f"netRemote.{NODE_EQ_PRESET}"] == 3
 
@@ -188,7 +198,16 @@ async def test_selects_switch_buttons_text_and_sensors(hass, config_entry, coord
     buttons = []
     await setup_buttons(hass, config_entry, buttons.extend)
     btn_by_key = {e._attr_translation_key: e for e in buttons}
-    assert set(btn_by_key) == {"bluetooth_pairing", "run_diagnostics"}
+    assert set(btn_by_key) == {
+        "bluetooth_pairing",
+        "save_preset",
+        "delete_preset",
+        "run_diagnostics",
+    }
+    await btn_by_key["save_preset"].async_press()
+    assert 3 in coordinator.presets
+    await btn_by_key["delete_preset"].async_press()
+    assert 3 not in coordinator.presets
     await btn_by_key["bluetooth_pairing"].async_press()
     assert fake_speaker.nodes[f"netRemote.{NODE_MODE}"] == 4  # Bluetooth
     assert fake_speaker.nodes[f"netRemote.{NODE_BT_DISCOVERABLE}"] == 1

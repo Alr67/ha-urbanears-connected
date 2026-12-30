@@ -126,16 +126,22 @@
       "bluetooth_pairing": {
         "name": "Bluetooth-Kopplung"
       },
+      "save_preset": {
+        "name": "Preset: Aktuelles speichern"
+      },
+      "delete_preset": {
+        "name": "Preset: Löschen"
+      },
       "run_diagnostics": {
         "name": "Diagnose ausführen"
       }
     },
     "number": {
       "bass": {
-        "name": "Bass"
+        "name": "Equalizer: Bass"
       },
       "treble": {
-        "name": "Höhen"
+        "name": "Equalizer: Höhen"
       },
       "led_brightness": {
         "name": "LED-Helligkeit"
@@ -147,6 +153,9 @@
       },
       "preset": {
         "name": "Preset"
+      },
+      "preset_slot": {
+        "name": "Preset: Platz"
       }
     },
     "sensor": {

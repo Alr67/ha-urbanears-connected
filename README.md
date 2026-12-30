@@ -29,9 +29,9 @@ Urbanears discontinued the official mobile app years ago, leaving owners unable 
 | --- | --- | --- |
 | `media_player` | **Speaker Media Player** | Power/standby, volume & mute, play/pause/stop/next/previous, shuffle & repeat, source selection (**Spotify**, **Internet Radio**, **Bluetooth**, **AUX**, **Google Cast**, **AirPlay**, **Multiroom**), artwork & metadata, **Internet Radio directory browsing & station search**, and native multiroom `media_player.join` / `media_player.unjoin`. |
 | `select` | **Equalizer** | Switch between all built-in EQ presets reported by the speaker plus `My EQ`. |
-| `number` | **Bass** & **Treble** | Fine-tune custom EQ bands directly; adjusting either slider automatically activates `My EQ`. |
+| `number` | **Equalizer: Bass** & **Equalizer: Treble** | Fine-tune the two custom `My EQ` bands directly (enabled when `My EQ` is selected). |
 | `number` | **LED brightness** | Control the front-panel LED indicator brightness (`0` to max steps) for night-mode automations. |
-| `select` | **Preset** | Recall any of the **7 hardware preset slots** (`1`–`7`). Pair with the `urbanears_speaker.save_preset`, `play_preset`, and `delete_preset` actions to manage presets without the physical dial. |
+| `select` / `button` | **Preset**, **Preset: Slot**, **Preset: Save current**, **Preset: Delete** | Recall, save, or clear any of the **7 hardware preset slots** (`1`–`7`) directly from the device page or via the `urbanears_speaker.save_preset`, `play_preset`, and `delete_preset` actions. |
 | `button` | **Bluetooth pairing** | Switches the speaker to Bluetooth and enters discoverable pairing mode directly over FSAPI — useful both for pairing new devices and recovering a stuck Bluetooth state without power-cycling. |
 | `sensor` | **Multiroom role** | Reports the speaker's live Solo/Multi state (`Solo`, `Member`, `Leader`) along with visible peer speakers. |
 | `switch` | **Transport optimisation** | Toggles Frontier Silicon multiroom transport optimisation to improve group sync stability on busy Wi-Fi networks. |

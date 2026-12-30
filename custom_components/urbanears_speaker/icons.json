@@ -4,6 +4,12 @@
       "bluetooth_pairing": {
         "default": "mdi:bluetooth-connect"
       },
+      "save_preset": {
+        "default": "mdi:content-save-outline"
+      },
+      "delete_preset": {
+        "default": "mdi:delete-outline"
+      },
       "run_diagnostics": {
         "default": "mdi:stethoscope"
       }
@@ -25,6 +31,9 @@
       },
       "preset": {
         "default": "mdi:playlist-music"
+      },
+      "preset_slot": {
+        "default": "mdi:numeric"
       }
     },
     "sensor": {

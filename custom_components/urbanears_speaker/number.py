@@ -7,7 +7,7 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import NODE_LED_INTENSITY
+from .const import CUSTOM_EQ_LABEL, NODE_LED_INTENSITY
 from .coordinator import EqBandInfo, UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
@@ -51,6 +51,16 @@ class EqBandNumber(UrbanearsEntity, NumberEntity):
         self._band = band
         self._attr_native_min_value = float(band.minimum)
         self._attr_native_max_value = float(band.maximum)
+
+    @property
+    def available(self) -> bool:
+        """Enable Bass/Treble sliders only when 'My EQ' is the active preset."""
+        if not super().available:
+            return False
+        preset = self.coordinator.current_eq_preset
+        if preset is None:
+            return True
+        return preset.label.casefold() == CUSTOM_EQ_LABEL.casefold()
 
     @property
     def native_value(self) -> float | None:

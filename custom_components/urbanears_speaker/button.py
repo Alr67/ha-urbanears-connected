@@ -23,6 +23,8 @@ async def async_setup_entry(
     async_add_entities(
         [
             BluetoothPairingButton(coordinator),
+            SavePresetButton(coordinator),
+            DeletePresetButton(coordinator),
             RunDiagnosticsButton(coordinator),
         ]
     )
@@ -37,6 +39,34 @@ class BluetoothPairingButton(UrbanearsEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Start Bluetooth pairing mode on the speaker."""
         await self.coordinator.async_start_bluetooth_pairing()
+
+
+class SavePresetButton(UrbanearsEntity, ButtonEntity):
+    """Button that saves the currently playing station/playlist into the chosen preset slot."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: UrbanearsCoordinator) -> None:
+        super().__init__(coordinator, key="save_preset")
+
+    async def async_press(self) -> None:
+        """Save current playback to the selected preset slot."""
+        await self.coordinator.async_save_preset(self.coordinator.selected_preset_slot)
+
+
+class DeletePresetButton(UrbanearsEntity, ButtonEntity):
+    """Button that clears the chosen preset slot."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: UrbanearsCoordinator) -> None:
+        super().__init__(coordinator, key="delete_preset")
+
+    async def async_press(self) -> None:
+        """Delete the selected preset slot."""
+        await self.coordinator.async_delete_preset(
+            self.coordinator.selected_preset_slot
+        )
 
 
 class RunDiagnosticsButton(UrbanearsEntity, ButtonEntity):

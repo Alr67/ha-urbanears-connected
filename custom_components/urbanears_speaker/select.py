@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import NODE_NAV_CURRENT_PRESET
+from .const import NODE_NAV_CURRENT_PRESET, PRESET_SLOTS
 from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
@@ -25,7 +25,7 @@ async def async_setup_entry(
     entities: list[SelectEntity] = []
     if coordinator.info.eq_presets:
         entities.append(EqualizerSelect(coordinator))
-    entities.append(PresetSelect(coordinator))
+    entities.extend([PresetSelect(coordinator), PresetSlotSelect(coordinator)])
     async_add_entities(entities)
 
 
@@ -99,3 +99,43 @@ class PresetSelect(UrbanearsEntity, SelectEntity):
                 f"Preset slot {slot_display} is not stored on this speaker"
             )
         await self.coordinator.async_play_preset(slot_zero_based)
+
+
+class PresetSlotSelect(UrbanearsEntity, SelectEntity):
+    """Configuration selector choosing which hardware preset slot (1-7) to save or delete."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: UrbanearsCoordinator) -> None:
+        super().__init__(coordinator, key="preset_slot")
+
+    def _format_slot(self, slot_zero_based: int) -> str:
+        preset = self.coordinator.presets.get(slot_zero_based)
+        name = str(preset.get("name") or "").strip() if preset else ""
+        label = name or "Empty"
+        return f"{slot_zero_based + 1}: {label}"
+
+    @property
+    def options(self) -> list[str]:
+        """Return all 7 hardware preset slots with their current contents."""
+        return [self._format_slot(slot) for slot in range(PRESET_SLOTS)]
+
+    @property
+    def current_option(self) -> str:
+        """Return the currently targeted preset slot."""
+        slot = min(max(self.coordinator.selected_preset_slot, 0), PRESET_SLOTS - 1)
+        return self._format_slot(slot)
+
+    async def async_select_option(self, option: str) -> None:
+        """Choose the target preset slot for Save/Delete buttons."""
+        prefix, _, _ = option.partition(":")
+        try:
+            slot_display = int(prefix.strip())
+        except ValueError as err:
+            raise HomeAssistantError(f"Invalid preset slot '{option}'") from err
+        if not 1 <= slot_display <= PRESET_SLOTS:
+            raise HomeAssistantError(
+                f"Preset slot must be between 1 and {PRESET_SLOTS}"
+            )
+        self.coordinator.selected_preset_slot = slot_display - 1
+        self.async_write_ha_state()

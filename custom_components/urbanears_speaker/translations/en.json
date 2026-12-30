@@ -126,16 +126,22 @@
       "bluetooth_pairing": {
         "name": "Bluetooth pairing"
       },
+      "save_preset": {
+        "name": "Preset: Save current"
+      },
+      "delete_preset": {
+        "name": "Preset: Delete"
+      },
       "run_diagnostics": {
         "name": "Run diagnostics"
       }
     },
     "number": {
       "bass": {
-        "name": "Bass"
+        "name": "Equalizer: Bass"
       },
       "treble": {
-        "name": "Treble"
+        "name": "Equalizer: Treble"
       },
       "led_brightness": {
         "name": "LED brightness"
@@ -147,6 +153,9 @@
       },
       "preset": {
         "name": "Preset"
+      },
+      "preset_slot": {
+        "name": "Preset: Slot"
       }
     },
     "sensor": {
