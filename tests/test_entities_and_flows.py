@@ -249,3 +249,30 @@ async def test_ha_diagnostics_redacts_private_fields(hass, config_entry, coordin
     assert "02:00:00:11:22:33" not in dumped
     assert "UEB-00012345" not in dumped
     assert "192.0.2." not in dumped
+
+
+async def test_config_flow_discovers_speakers_and_falls_back(hass, monkeypatch):
+    """User flow presents discovered speakers directly, or falls back to manual form."""
+    from custom_components.urbanears_speaker import config_flow as cf
+
+    # Case 1: speakers discovered -> shows picker form with discovered device
+    async def _fake_discover(_hass):
+        return [{"host": "192.0.2.10", "name": "Living Room", "model": "Baggen XL"}]
+
+    monkeypatch.setattr(cf, "_async_discover_speakers", _fake_discover)
+    flow = cf.UrbanearsConfigFlow()
+    flow.hass = hass
+    res = await flow.async_step_user()
+    assert res["type"] == "form"
+    assert res["step_id"] == "user"
+
+    # Case 2: no speakers discovered -> falls straight to manual IP form
+    async def _fake_empty(_hass):
+        return []
+
+    monkeypatch.setattr(cf, "_async_discover_speakers", _fake_empty)
+    flow2 = cf.UrbanearsConfigFlow()
+    flow2.hass = hass
+    res2 = await flow2.async_step_user()
+    assert res2["type"] == "form"
+    assert res2["step_id"] == "manual"

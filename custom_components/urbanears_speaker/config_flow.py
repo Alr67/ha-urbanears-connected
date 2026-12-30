@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
 
@@ -30,9 +32,11 @@ from homeassistant.helpers.selector import (
 
 try:
     from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+    from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 except ImportError:  # pragma: no cover - HA < 2025.1 compatibility
     from homeassistant.components.dhcp import DhcpServiceInfo  # type: ignore[no-redef]
+    from homeassistant.components.ssdp import SsdpServiceInfo  # type: ignore[no-redef]
     from homeassistant.components.zeroconf import (  # type: ignore[no-redef]
         ZeroconfServiceInfo,
     )
@@ -68,6 +72,85 @@ CONF_PROVISION = "provision"
 CONF_SSID = "ssid"
 CONF_PASSPHRASE = "passphrase"
 CONF_NAME = "name"
+CONF_DEVICE = "device"
+
+CHOICE_MANUAL = "__manual__"
+CHOICE_PROVISION = "__provision__"
+
+_SUPPORTED_MODEL_PREFIXES = ("baggen", "stammen", "lotsen")
+_CAST_SERVICE = "_googlecast._tcp.local."
+_DISCOVERY_TIMEOUT = 2.5
+
+
+async def _async_discover_speakers(hass: HomeAssistant) -> list[dict[str, str]]:
+    """Actively scan mDNS for Urbanears speakers on the LAN using HA's shared Zeroconf."""
+    try:
+        from homeassistant.components import zeroconf as ha_zeroconf
+        from zeroconf import IPVersion, ServiceStateChange
+        from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
+    except ImportError:
+        return []
+
+    try:
+        aiozc = await ha_zeroconf.async_get_async_instance(hass)
+    except Exception:
+        return []
+
+    names: set[str] = set()
+
+    def _on_state_change(
+        zeroconf: Any,
+        service_type: str,
+        name: str,
+        state_change: Any,
+    ) -> None:
+        if state_change is ServiceStateChange.Added:
+            names.add(name)
+
+    browser = AsyncServiceBrowser(
+        aiozc.zeroconf, _CAST_SERVICE, handlers=[_on_state_change]
+    )
+    try:
+        await asyncio.sleep(_DISCOVERY_TIMEOUT)
+    finally:
+        await browser.async_cancel()
+
+    if not names:
+        return []
+
+    infos = [AsyncServiceInfo(_CAST_SERVICE, name) for name in names]
+    await asyncio.gather(
+        *(info.async_request(aiozc.zeroconf, 1500) for info in infos),
+        return_exceptions=True,
+    )
+
+    found: dict[str, dict[str, str]] = {}
+    for info in infos:
+        props = {
+            (k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)): (
+                v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v or "")
+            )
+            for k, v in (info.properties or {}).items()
+        }
+        model = props.get("md", "").strip()
+        service_name = info.name.lower()
+        if not (
+            model.lower().startswith(_SUPPORTED_MODEL_PREFIXES)
+            or service_name.startswith(_SUPPORTED_MODEL_PREFIXES)
+        ):
+            continue
+        addresses = info.parsed_addresses(IPVersion.V4Only)
+        if not addresses:
+            continue
+        host = addresses[0]
+        friendly = props.get("fn", "").strip() or model or host
+        found[host] = {
+            "host": host,
+            "name": friendly,
+            "model": model or "Urbanears Connected",
+        }
+
+    return sorted(found.values(), key=lambda item: (item["name"].casefold(), item["host"]))
 
 
 class _InvalidHostError(Exception):
@@ -116,6 +199,7 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovered_host: str = ""
         self._discovered_name: str = "Urbanears Speaker"
         self._discovered_model: str = "Urbanears Connected"
+        self._discovered_speakers: list[dict[str, str]] = []
         self._provision_host: str = DEFAULT_SETUP_HOST
         self._provision_pin: str = DEFAULT_PIN
         self._provision_info: dict[str, str] = {}
@@ -130,7 +214,91 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle manual speaker setup or branch to setup-AP Wi-Fi provisioning."""
+        """Discover speakers on the LAN for 1-click setup, falling back to manual IP."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            choice = str(user_input.get(CONF_DEVICE) or "")
+            pin = str(user_input.get(CONF_PIN) or DEFAULT_PIN)
+
+            if choice == CHOICE_MANUAL:
+                return await self.async_step_manual()
+            if choice == CHOICE_PROVISION:
+                self._provision_pin = pin
+                return await self.async_step_provision()
+
+            try:
+                validated = await _async_validate_speaker(self.hass, choice, pin)
+            except _InvalidHostError:
+                errors["base"] = "invalid_host"
+            except FsApiAuthError:
+                errors["base"] = "invalid_auth"
+            except (FsApiConnectionError, FsApiError):
+                errors["base"] = "cannot_connect"
+            except Exception:
+                _LOGGER.exception("Unexpected error connecting to Urbanears speaker")
+                errors["base"] = "unknown"
+            else:
+                await self.async_set_unique_id(validated["radio_id"])
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title=validated["title"],
+                    data={CONF_HOST: validated["host"], CONF_PIN: pin},
+                )
+        else:
+            configured_hosts = {
+                str(entry.data.get(CONF_HOST, "")).strip()
+                for entry in self._async_current_entries()
+            }
+            discovered = await _async_discover_speakers(self.hass)
+            self._discovered_speakers = [
+                item for item in discovered if item["host"] not in configured_hosts
+            ]
+            if not self._discovered_speakers:
+                return await self.async_step_manual()
+
+        options = [
+            SelectOptionDict(
+                value=item["host"],
+                label=f"{item['name']} ({item['model']}) — {item['host']}",
+            )
+            for item in self._discovered_speakers
+        ]
+        options.append(
+            SelectOptionDict(value=CHOICE_MANUAL, label="Enter IP address manually")
+        )
+        options.append(
+            SelectOptionDict(
+                value=CHOICE_PROVISION, label="Set up a new speaker over Wi-Fi"
+            )
+        )
+
+        default_device = (user_input or {}).get(
+            CONF_DEVICE, self._discovered_speakers[0]["host"]
+        )
+        default_pin = (user_input or {}).get(CONF_PIN, DEFAULT_PIN)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_DEVICE, default=default_device): SelectSelector(
+                    SelectSelectorConfig(
+                        options=options,
+                        mode=SelectSelectorMode.LIST,
+                    )
+                ),
+                vol.Optional(CONF_PIN, default=default_pin): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="user",
+            data_schema=schema,
+            errors=errors,
+        )
+
+    async def async_step_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle manual speaker IP entry or branch to setup-AP Wi-Fi provisioning."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -174,7 +342,7 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(
-            step_id="user",
+            step_id="manual",
             data_schema=schema,
             errors=errors,
         )
@@ -346,6 +514,41 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
         except FsApiAuthError:
             # Custom PIN is set on the speaker: avoid duplicate flow for the same IP
             # and proceed to confirm step so the user can enter their PIN.
+            self._async_abort_entries_match({CONF_HOST: cleaned_host})
+        except (FsApiConnectionError, FsApiError):
+            return self.async_abort(reason="cannot_connect")
+        else:
+            await self.async_set_unique_id(validated["radio_id"])
+            self._abort_if_unique_id_configured(updates={CONF_HOST: cleaned_host})
+            self._discovered_name = validated["title"] or friendly_name
+            self._discovered_model = validated["model"] or model_hint
+
+        self.context["title_placeholders"] = {"name": self._discovered_name}
+        return await self.async_step_zeroconf_confirm()
+
+    async def async_step_ssdp(
+        self, discovery_info: SsdpServiceInfo
+    ) -> ConfigFlowResult:
+        """Handle UPnP/SSDP discovery."""
+        host = urlparse(discovery_info.ssdp_location or "").hostname or ""
+        try:
+            cleaned_host = validate_local_host(host)
+        except FsApiError:
+            return self.async_abort(reason="cannot_connect")
+
+        upnp = discovery_info.upnp or {}
+        friendly_name = str(upnp.get("friendlyName") or cleaned_host).strip()
+        model_hint = str(upnp.get("modelName") or "Urbanears Connected").strip()
+
+        self._discovered_host = cleaned_host
+        self._discovered_name = friendly_name
+        self._discovered_model = model_hint
+
+        try:
+            validated = await _async_validate_speaker(
+                self.hass, cleaned_host, DEFAULT_PIN
+            )
+        except FsApiAuthError:
             self._async_abort_entries_match({CONF_HOST: cleaned_host})
         except (FsApiConnectionError, FsApiError):
             return self.async_abort(reason="cannot_connect")

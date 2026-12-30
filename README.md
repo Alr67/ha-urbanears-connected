@@ -13,7 +13,7 @@ Full local control, multiroom management, Wi-Fi provisioning, and automated heal
 | --- | --- | --- | --- |
 | **Urbanears Baggen Connected** | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
 | **Urbanears Stammen Connected** | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
-| **Urbanears Lotsen Connected** *(untested, same platform)* | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
+| **Urbanears Lotsen Connected** | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
 
 Urbanears discontinued the official mobile app years ago, leaving owners unable to adjust speaker settings, pair Bluetooth reliably, configure Wi-Fi after a reset, or diagnose mystery reboots. This integration replaces **every feature of the original app** and adds proactive Wi-Fi and crash-report health monitoring natively inside Home Assistant.
 
@@ -206,86 +206,6 @@ actions:
     data:
       value: "{{ 0 if trigger.id == 'night' else 60 }}"
 ```
-
----
-
-## Bonus: Fixing Dead Cloud NTP & Spotify DNS Caching on Your LAN
-
-Urbanears Connected firmware (`1.3.26`) still expects legacy Frontier Silicon and Zound cloud infrastructure that is either unreachable or retired:
-
-- **Dead Frontier NTP servers**: The speakers try to sync time with `ntp-1.wifiradiofrontier.com`, `ntp-2.wifiradiofrontier.com`, and `ntp-3.wifiradiofrontier.com`. When those fail, clocks drift and crash timestamps become inaccurate. Redirecting them to a **local NTP server** keeps speaker time accurate without internet dependency.
-- **Frequent `apresolve.spotify.com` lookups**: Spotify Connect resolves `apresolve.spotify.com` with very short TTLs; caching it on your local DNS resolver reduces DNS stalls and playback stutter.
-- **Dead Zound / Urbanears cloud endpoints**: The firmware still polls retired endpoints such as `urbanears-dev-spotify.herokuapp.com` and `bitbucket.org/zoundindustries/radiopresets`. Returning fast `NXDOMAIN`/`0.0.0.0` responses prevents slow connection timeouts.
-
-> **Note on RFC 5737 example addresses below:** Replace `192.0.2.1` with your local NTP server / router IP, `192.0.2.0/24` with your LAN subnet, and `192.0.2.10` with your speaker's static DHCP IP.
-
-### 1. Local NTP Server (`chrony`)
-
-If your router already runs an NTP server (such as OpenWrt, OPNsense, pfSense, or UniFi), you can point the DNS rewrites directly at your router IP. Otherwise, enable a lightweight `chrony` server on a Linux host or Raspberry Pi (`/etc/chrony/chrony.conf`):
-
-```ini
-pool pool.ntp.org iburst
-allow 192.0.2.0/24
-local stratum 10
-```
-
-Reload with `sudo systemctl restart chrony` and verify UDP port `123` is reachable from your LAN.
-
-### 2. AdGuard Home
-
-In **AdGuard Home → Filters → DNS rewrites**, add rewrites pointing the Frontier NTP hosts to your local NTP server (`192.0.2.1`):
-
-| Domain | Answer |
-| --- | --- |
-| `ntp-1.wifiradiofrontier.com` | `192.0.2.1` |
-| `ntp-2.wifiradiofrontier.com` | `192.0.2.1` |
-| `ntp-3.wifiradiofrontier.com` | `192.0.2.1` |
-
-In **Filters → Custom filtering rules**, sinkhole the dead Zound Heroku app globally, and optionally block `bitbucket.org` **only for your speaker's IP** (so laptops/servers on your LAN can still access Bitbucket):
-
-```adblock
-||urbanears-dev-spotify.herokuapp.com^
-||bitbucket.org^$client=192.0.2.10
-```
-
-To cache `apresolve.spotify.com` reliably and avoid Spotify Connect micro-stutters, open **Settings → DNS settings** and enable:
-
-- **Optimistic caching**: Enabled
-- **Override minimum TTL**: `300` (seconds)
-
-### 3. Pi-hole / `dnsmasq`
-
-Create `/etc/dnsmasq.d/99-urbanears.conf` (replace `192.0.2.1` with your local NTP server IP):
-
-```ini
-# Redirect legacy Frontier Silicon NTP servers to local LAN NTP
-address=/ntp-1.wifiradiofrontier.com/192.0.2.1
-address=/ntp-2.wifiradiofrontier.com/192.0.2.1
-address=/ntp-3.wifiradiofrontier.com/192.0.2.1
-
-# Sinkhole retired Zound Spotify helper endpoint
-address=/urbanears-dev-spotify.herokuapp.com/0.0.0.0
-
-# Optional: only uncomment if NO device on your LAN needs bitbucket.org
-# (For speaker-only blocking in Pi-hole, assign bitbucket.org to a speaker-only Group in Group Management instead.)
-# address=/bitbucket.org/0.0.0.0
-
-# Keep Spotify apresolve.spotify.com and other short-TTL records cached longer
-min-cache-ttl=300
-cache-size=10000
-```
-
-Apply the configuration:
-
-```bash
-# Pi-hole
-pihole restartdns
-
-# Standalone dnsmasq
-sudo systemctl restart dnsmasq
-```
-
-*(In Pi-hole v5/v6, to block `bitbucket.org` for `bitbucket.org/zoundindustries/radiopresets` requests without affecting other LAN devices, create a dedicated Pi-hole **Group** containing only your Urbanears speaker clients and assign `bitbucket.org` as an exact block rule to that group.)*
 
 ---
 

@@ -2,8 +2,20 @@
   "config": {
     "step": {
       "user": {
+        "title": "Urbanears-Lautsprecher auswählen",
+        "description": "Wähle einen im Netzwerk gefundenen Urbanears-Lautsprecher aus oder nutze die manuelle Einrichtung / WLAN-Einrichtung.",
+        "data": {
+          "device": "Lautsprecher",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "device": "Im lokalen Netzwerk gefundene Urbanears-Lautsprecher.",
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234)."
+        }
+      },
+      "manual": {
         "title": "Mit Urbanears-Lautsprecher verbinden",
-        "description": "Gib die lokale IP-Adresse oder den Hostnamen und die PIN deines Urbanears-Connected-Lautsprechers ein oder aktiviere die WLAN-Einrichtung für einen neuen oder zurückgesetzten Lautsprecher.",
+        "description": "In diesem Subnetz wurden keine nicht konfigurierten Lautsprecher automatisch gefunden. Gib die lokale IP-Adresse oder den Hostnamen und die PIN ein oder aktiviere die WLAN-Einrichtung.",
         "data": {
           "host": "Host",
           "pin": "PIN",

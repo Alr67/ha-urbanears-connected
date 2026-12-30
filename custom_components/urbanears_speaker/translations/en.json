@@ -2,8 +2,20 @@
   "config": {
     "step": {
       "user": {
+        "title": "Select Urbanears speaker",
+        "description": "Choose a discovered Urbanears speaker on your network, or pick manual setup / Wi-Fi provisioning.",
+        "data": {
+          "device": "Speaker",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "device": "Discovered Urbanears speakers on your local network.",
+          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+        }
+      },
+      "manual": {
         "title": "Connect to Urbanears speaker",
-        "description": "Enter the local IP address or hostname and PIN of your Urbanears Connected speaker, or enable Wi-Fi provisioning to set up a new or factory-reset speaker.",
+        "description": "No unconfigured speakers were automatically discovered on this subnet. Enter the speaker's local IP address or hostname and PIN, or enable Wi-Fi provisioning for a new speaker.",
         "data": {
           "host": "Host",
           "pin": "PIN",

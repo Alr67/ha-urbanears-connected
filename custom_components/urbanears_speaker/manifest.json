@@ -2,6 +2,7 @@
   "domain": "urbanears_speaker",
   "name": "Urbanears Connected",
   "after_dependencies": [
+    "ssdp",
     "zeroconf"
   ],
   "codeowners": [
@@ -23,8 +24,40 @@
   "requirements": [
     "defusedxml>=0.7.1"
   ],
+  "ssdp": [
+    {
+      "manufacturer": "Urbanears"
+    },
+    {
+      "modelName": "Baggen"
+    },
+    {
+      "modelName": "Stammen"
+    },
+    {
+      "modelName": "Lotsen"
+    }
+  ],
   "version": "1.0.0",
   "zeroconf": [
+    {
+      "type": "_googlecast._tcp.local.",
+      "properties": {
+        "md": "baggen*"
+      }
+    },
+    {
+      "type": "_googlecast._tcp.local.",
+      "properties": {
+        "md": "stammen*"
+      }
+    },
+    {
+      "type": "_googlecast._tcp.local.",
+      "properties": {
+        "md": "lotsen*"
+      }
+    },
     {
       "type": "_googlecast._tcp.local.",
       "name": "baggen*"

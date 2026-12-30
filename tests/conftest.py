@@ -308,6 +308,9 @@ def _install_ha_stubs() -> None:
         ) -> None:
             return None
 
+        def _async_current_entries(self, include_ignore: bool | None = None) -> list[Any]:
+            return self.hass.config_entries.async_entries(self.domain) if self.hass else []
+
         def async_show_form(
             self,
             *,
@@ -1161,9 +1164,23 @@ def _install_ha_stubs() -> None:
 
     ha_diag.async_redact_data = async_redact_data
 
-    # homeassistant.components.zeroconf & dhcp (legacy import paths)
+    # homeassistant.helpers.service_info.ssdp + legacy homeassistant.components.ssdp
+    ha_si_ssdp = _make_module("homeassistant.helpers.service_info.ssdp")
+
+    @dataclass
+    class SsdpServiceInfo:
+        ssdp_location: str | None = None
+        upnp: dict[str, Any] = field(default_factory=dict)
+        ssdp_usn: str = ""
+        ssdp_st: str = ""
+
+    ha_si_ssdp.SsdpServiceInfo = SsdpServiceInfo
+
+    # homeassistant.components.zeroconf, ssdp & dhcp (legacy import paths)
     ha_zc = _make_module("homeassistant.components.zeroconf")
     ha_zc.ZeroconfServiceInfo = ZeroconfServiceInfo
+    ha_ssdp = _make_module("homeassistant.components.ssdp")
+    ha_ssdp.SsdpServiceInfo = SsdpServiceInfo
     ha_dhcp = _make_module("homeassistant.components.dhcp")
     ha_dhcp.DhcpServiceInfo = DhcpServiceInfo
 
