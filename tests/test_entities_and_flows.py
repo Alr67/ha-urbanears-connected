@@ -44,7 +44,12 @@ from custom_components.urbanears_speaker.select import async_setup_entry as setu
 from custom_components.urbanears_speaker.sensor import async_setup_entry as setup_sensors
 from custom_components.urbanears_speaker.switch import async_setup_entry as setup_switches
 from custom_components.urbanears_speaker.text import async_setup_entry as setup_texts
-from homeassistant.components.media_player import BrowseError, MediaPlayerState
+from homeassistant.components.media_player import (
+    BrowseError,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    RepeatMode,
+)
 
 
 @pytest_asyncio.fixture
@@ -52,6 +57,8 @@ async def coordinator(hass, config_entry, api) -> UrbanearsCoordinator:
     """Create and run first refresh on an UrbanearsCoordinator."""
     coord = UrbanearsCoordinator(hass, config_entry, api)
     await coord.async_config_entry_first_refresh()
+    if coord._health_task is not None:
+        await coord._health_task
     config_entry.runtime_data = coord
     hass.config_entries.add(config_entry)
     return coord
@@ -125,6 +132,20 @@ async def test_media_player_controls_eq_and_browsing(hass, config_entry, coordin
 
     await player.async_turn_off()
     assert fake_speaker.nodes[f"netRemote.{NODE_POWER}"] == 0
+
+    # Verify Frontier Silicon PlayCaps bitmask (including SEEK=0x100) and RepeatMode.ONE.
+    fake_speaker.nodes["netRemote.play.caps"] = (1 << 0) | (1 << 2) | (1 << 8)
+    await coordinator.async_refresh()
+    feats = player.supported_features
+    assert MediaPlayerEntityFeature.PAUSE in feats
+    assert MediaPlayerEntityFeature.PLAY in feats
+    assert MediaPlayerEntityFeature.NEXT_TRACK in feats
+    assert MediaPlayerEntityFeature.SEEK in feats
+    assert MediaPlayerEntityFeature.STOP not in feats
+
+    await player.async_set_repeat(RepeatMode.ONE)
+    assert fake_speaker.nodes["netRemote.play.repeat"] == 2
+    assert player.repeat == RepeatMode.ONE
 
 
 async def test_numbers_bass_treble_and_led(hass, config_entry, coordinator, fake_speaker):

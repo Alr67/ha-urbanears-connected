@@ -223,6 +223,7 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         self.last_diagnostics_run: datetime | None = None
         self._last_preset_refresh: float = 0.0
         self._last_health_refresh: float = 0.0
+        self._health_task: asyncio.Task[Any] | None = None
         self._poll_nodes: tuple[str, ...] = POLLED_NODES
 
     async def _async_setup(self) -> None:
@@ -338,9 +339,28 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
 
         if now - self._last_health_refresh >= HEALTH_REFRESH_SECONDS:
             self._last_health_refresh = now
-            await self._async_refresh_health(data)
+            # Run crash-report downloads in the background so startup and 5s polls never block.
+            if self._health_task is None or self._health_task.done():
+                self._health_task = self.hass.async_create_task(
+                    self._async_background_health_refresh(dict(data))
+                )
 
         return data
+
+    async def _async_background_health_refresh(
+        self, latest_data: dict[str, FsValue]
+    ) -> None:
+        """Refresh uptime and crash diagnostics without blocking regular state polls."""
+        try:
+            await self._async_refresh_health(latest_data)
+        except Exception:  # pragma: no cover - defensive background guard
+            _LOGGER.debug(
+                "Background health refresh failed for %s",
+                self.info.friendly_name,
+                exc_info=True,
+            )
+        else:
+            self.async_update_listeners()
 
     async def _async_refresh_presets_and_peers(self) -> None:
         """Refresh stored presets and visible multiroom peer speakers."""
@@ -376,7 +396,13 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         uptime = await self.api.get_uptime()
         self.uptime_seconds = uptime
         if uptime is not None:
-            self.last_restart = datetime.now(UTC) - timedelta(seconds=uptime)
+            candidate = datetime.now(UTC) - timedelta(seconds=uptime)
+            # Avoid recorder noise from ±1-2s polling jitter when the speaker hasn't rebooted.
+            if (
+                self.last_restart is None
+                or abs((candidate - self.last_restart).total_seconds()) > 10
+            ):
+                self.last_restart = candidate
         else:
             self.last_restart = None
 

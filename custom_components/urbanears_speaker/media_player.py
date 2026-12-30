@@ -103,14 +103,23 @@ _BASE_FEATURES: MediaPlayerEntityFeature = (
 class PlayCaps(IntFlag):
     """Bitmask flags reported by Frontier Silicon netRemote.play.caps."""
 
-    STOP = 1
-    PLAY = 2
-    PAUSE = 4
-    NEXT = 8
-    PREV = 16
-    SEEK = 32
-    SHUFFLE = 64
-    REPEAT = 128
+    PAUSE = 1 << 0
+    STOP = 1 << 1
+    SKIP_NEXT = 1 << 2
+    SKIP_PREVIOUS = 1 << 3
+    FAST_FORWARD = 1 << 4
+    REWIND = 1 << 5
+    SHUFFLE = 1 << 6
+    REPEAT = 1 << 7
+    SEEK = 1 << 8
+    APPLY_FEEDBACK = 1 << 9
+    SCROBBLING = 1 << 10
+    ADD_PRESET = 1 << 11
+    THUMBS_UP = 1 << 12
+    THUMBS_DOWN = 1 << 13
+    SKIP_FORWARD = 1 << 14
+    SKIP_BACKWARD = 1 << 15
+    REPEAT_ONE = 1 << 16
 
 
 async def async_setup_entry(
@@ -190,28 +199,26 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         raw = self.coordinator.int_value(NODE_PLAY_CAPS)
         if not raw or raw < 0:
             return PlayCaps(0)
-        return PlayCaps(raw & 0xFF)
+        return PlayCaps(raw)
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
         """Return supported features combining static capabilities and play.caps."""
         features = _BASE_FEATURES
         caps = self._play_caps
-        if PlayCaps.STOP in caps:
-            features |= MediaPlayerEntityFeature.STOP
-        if PlayCaps.PLAY in caps:
-            features |= MediaPlayerEntityFeature.PLAY
         if PlayCaps.PAUSE in caps:
-            features |= MediaPlayerEntityFeature.PAUSE
-        if PlayCaps.NEXT in caps:
+            features |= MediaPlayerEntityFeature.PAUSE | MediaPlayerEntityFeature.PLAY
+        if PlayCaps.STOP in caps:
+            features |= MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PLAY
+        if PlayCaps.SKIP_NEXT in caps:
             features |= MediaPlayerEntityFeature.NEXT_TRACK
-        if PlayCaps.PREV in caps:
+        if PlayCaps.SKIP_PREVIOUS in caps:
             features |= MediaPlayerEntityFeature.PREVIOUS_TRACK
         if PlayCaps.SEEK in caps:
             features |= MediaPlayerEntityFeature.SEEK
         if PlayCaps.SHUFFLE in caps:
             features |= MediaPlayerEntityFeature.SHUFFLE_SET
-        if PlayCaps.REPEAT in caps:
+        if PlayCaps.REPEAT in caps or PlayCaps.REPEAT_ONE in caps:
             features |= MediaPlayerEntityFeature.REPEAT_SET
         return features
 
@@ -343,7 +350,11 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         raw = self.coordinator.int_value(NODE_PLAY_REPEAT)
         if raw is None:
             return None
-        return RepeatMode.ALL if raw else RepeatMode.OFF
+        if raw == 2:
+            return RepeatMode.ONE
+        if raw == 1:
+            return RepeatMode.ALL
+        return RepeatMode.OFF
 
     def _loaded_coordinators(self) -> list[UrbanearsCoordinator]:
         """Return all loaded Urbanears coordinators across config entries."""
@@ -426,6 +437,8 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Mute or unmute the speaker."""
+        if self.is_volume_muted is mute:
+            return
         await self.coordinator.async_set(NODE_MUTE, 1 if mute else 0)
 
     async def async_select_source(self, source: str) -> None:
@@ -472,9 +485,13 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
 
     async def async_set_repeat(self, repeat: RepeatMode) -> None:
         """Set repeat mode."""
-        await self.coordinator.async_set(
-            NODE_PLAY_REPEAT, 0 if repeat == RepeatMode.OFF else 1
-        )
+        if repeat == RepeatMode.ONE:
+            value = 2
+        elif repeat == RepeatMode.ALL:
+            value = 1
+        else:
+            value = 0
+        await self.coordinator.async_set(NODE_PLAY_REPEAT, value)
 
     async def async_join_players(self, group_members: list[str]) -> None:
         """Make this speaker the multiroom leader and join the requested speakers."""
@@ -495,6 +512,21 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
                 )
             if target not in targets:
                 targets.append(target)
+
+        # If this speaker is not already the group leader, clear any existing group
+        # first so this speaker reliably becomes the leader (first to join leads).
+        my_role = await self.coordinator.async_run(
+            self.coordinator.async_read_group_role, refresh=False
+        )
+        if my_role != GROUP_LEADER:
+            for other in self._loaded_coordinators():
+                if other is self.coordinator:
+                    continue
+                other_role = await other.async_run(
+                    other.async_read_group_role, refresh=False
+                )
+                if other_role != GROUP_SOLO:
+                    await other.async_run(lambda o=other: o.async_set_multi(False))
 
         await self.coordinator.async_run(self.coordinator.async_lead_group)
         for member in targets:
@@ -533,6 +565,10 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         query: SearchMediaQuery,
     ) -> SearchMedia:
         """Search presets and Internet Radio stations."""
+        if SearchMedia is None:
+            raise HomeAssistantError(
+                "Media search requires Home Assistant 2025.6 or newer"
+            )
         results = await async_search_speaker_media(self.coordinator, query.search_query)
         return SearchMedia(result=results)
 

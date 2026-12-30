@@ -78,6 +78,8 @@ class PresetSelect(UrbanearsEntity, SelectEntity):
     @property
     def current_option(self) -> str | None:
         """Return the currently active preset, if any."""
+        if not self.coordinator.is_on:
+            return None
         slot = self.coordinator.int_value(NODE_NAV_CURRENT_PRESET)
         if slot is None or slot not in self.coordinator.presets:
             return None
