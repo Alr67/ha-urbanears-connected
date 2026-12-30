@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import voluptuous as vol
@@ -13,12 +15,17 @@ from homeassistant.core import (
     ServiceResponse,
     SupportsResponse,
 )
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import (
     config_validation as cv,
     entity_registry as er,
     service as service_helper,
 )
+
+try:
+    from homeassistant.const import ENTITY_MATCH_ALL
+except ImportError:  # pragma: no cover - lightweight test stub fallback
+    ENTITY_MATCH_ALL = "all"
 
 from .const import DOMAIN, NODE_FRIENDLY_NAME, PRESET_SLOTS
 from .coordinator import UrbanearsCoordinator
@@ -41,14 +48,51 @@ _SLOT_SCHEMA = cv.make_entity_service_schema(
 _DIAGNOSTICS_SCHEMA = cv.make_entity_service_schema({})
 
 
+def _resolve_all_loaded_targets(
+    hass: HomeAssistant,
+) -> list[tuple[str, UrbanearsCoordinator]]:
+    """Return all loaded Urbanears speakers for ENTITY_MATCH_ALL targeting."""
+    ent_reg = er.async_get(hass)
+    get_ent_id = getattr(ent_reg, "async_get_entity_id", None)
+    targets: list[tuple[str, UrbanearsCoordinator]] = []
+
+    for config_entry in hass.config_entries.async_entries(DOMAIN):
+        if config_entry.state is not ConfigEntryState.LOADED:
+            continue
+        coord = getattr(config_entry, "runtime_data", None)
+        if not isinstance(coord, UrbanearsCoordinator):
+            continue
+        ent_id = (
+            get_ent_id("media_player", DOMAIN, coord.info.radio_id)
+            if callable(get_ent_id)
+            else None
+        )
+        targets.append((ent_id or f"media_player.{config_entry.entry_id}", coord))
+
+    if not targets:
+        raise ServiceValidationError(
+            "No loaded Urbanears speaker matched the specified target"
+        )
+    return targets
+
+
 def _resolve_targets(
     hass: HomeAssistant, call: ServiceCall
 ) -> list[tuple[str, UrbanearsCoordinator]]:
     """Resolve targeted media_player entities to loaded speaker coordinators."""
+    raw_entity_id = call.data.get("entity_id")
+    if raw_entity_id == ENTITY_MATCH_ALL or (
+        isinstance(raw_entity_id, (list, tuple, set))
+        and ENTITY_MATCH_ALL in raw_entity_id
+    ):
+        return _resolve_all_loaded_targets(hass)
+
     selected = service_helper.async_extract_referenced_entity_ids(hass, call)
     entity_ids = list(
         dict.fromkeys([*selected.referenced, *selected.indirectly_referenced])
     )
+    if ENTITY_MATCH_ALL in entity_ids:
+        return _resolve_all_loaded_targets(hass)
     if not entity_ids:
         raise ServiceValidationError("No Urbanears speaker entity was targeted")
 
@@ -89,29 +133,56 @@ def _resolve_targets(
     return targets
 
 
+async def _async_run_on_targets(
+    targets: list[tuple[str, UrbanearsCoordinator]],
+    action: Callable[[UrbanearsCoordinator], Awaitable[Any]],
+) -> None:
+    """Execute an action concurrently across targets, raising combined errors if any fail."""
+    outcomes = await asyncio.gather(
+        *(action(coordinator) for _, coordinator in targets),
+        return_exceptions=True,
+    )
+    errors: list[str] = []
+    for (entity_id, _), outcome in zip(targets, outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            if not isinstance(outcome, Exception):
+                raise outcome
+            errors.append(f"{entity_id}: {outcome}")
+    if errors:
+        raise HomeAssistantError("; ".join(errors))
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Register domain services for Urbanears Connected speakers."""
 
     async def _handle_play_preset(call: ServiceCall) -> None:
         slot_zero_based = int(call.data[ATTR_SLOT]) - 1
-        for _, coordinator in _resolve_targets(hass, call):
-            await coordinator.async_play_preset(slot_zero_based)
+        targets = _resolve_targets(hass, call)
+        await _async_run_on_targets(
+            targets, lambda coord: coord.async_play_preset(slot_zero_based)
+        )
 
     async def _handle_save_preset(call: ServiceCall) -> None:
         slot_zero_based = int(call.data[ATTR_SLOT]) - 1
-        for _, coordinator in _resolve_targets(hass, call):
-            await coordinator.async_save_preset(slot_zero_based)
+        targets = _resolve_targets(hass, call)
+        await _async_run_on_targets(
+            targets, lambda coord: coord.async_save_preset(slot_zero_based)
+        )
 
     async def _handle_delete_preset(call: ServiceCall) -> None:
         slot_zero_based = int(call.data[ATTR_SLOT]) - 1
-        for _, coordinator in _resolve_targets(hass, call):
-            await coordinator.async_delete_preset(slot_zero_based)
+        targets = _resolve_targets(hass, call)
+        await _async_run_on_targets(
+            targets, lambda coord: coord.async_delete_preset(slot_zero_based)
+        )
 
-    async def _handle_run_diagnostics(call: ServiceCall) -> ServiceResponse:
-        results: dict[str, Any] = {}
-        for entity_id, coordinator in _resolve_targets(hass, call):
-            summary = await coordinator.async_run_diagnostics(force=True)
-            results[entity_id] = redact_private(
+    async def _run_one_diagnostics(
+        entity_id: str, coordinator: UrbanearsCoordinator
+    ) -> tuple[str, dict[str, Any]]:
+        summary = await coordinator.async_run_diagnostics(force=True)
+        return (
+            entity_id,
+            redact_private(
                 {
                     "speaker": coordinator.text_value(NODE_FRIENDLY_NAME)
                     or coordinator.info.friendly_name,
@@ -123,9 +194,39 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     "incidents_count": coordinator.incidents_count,
                     "diagnostics": summary,
                 }
-            )
+            ),
+        )
+
+    async def _handle_run_diagnostics(call: ServiceCall) -> ServiceResponse:
+        targets = _resolve_targets(hass, call)
+        outcomes = await asyncio.gather(
+            *(
+                _run_one_diagnostics(entity_id, coordinator)
+                for entity_id, coordinator in targets
+            ),
+            return_exceptions=True,
+        )
+        results: dict[str, Any] = {}
+        errors: list[str] = []
+        for (entity_id, coordinator), outcome in zip(targets, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if not isinstance(outcome, Exception):
+                    raise outcome
+                errors.append(f"{entity_id}: {outcome}")
+                results[entity_id] = redact_private(
+                    {
+                        "speaker": coordinator.text_value(NODE_FRIENDLY_NAME)
+                        or coordinator.info.friendly_name,
+                        "error": str(outcome),
+                    }
+                )
+            else:
+                _, payload = outcome
+                results[entity_id] = payload
         if call.return_response:
             return results
+        if errors:
+            raise HomeAssistantError("; ".join(errors))
         return None
 
     if not hass.services.has_service(DOMAIN, SERVICE_PLAY_PRESET):

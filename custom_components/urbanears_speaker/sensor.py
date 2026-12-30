@@ -18,15 +18,15 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import NODE_GROUP_STATE
 from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
 PARALLEL_UPDATES = 1
 
-MULTIROOM_ROLE_OPTIONS: list[str] = ["solo", "member", "leader", "unknown"]
+MULTIROOM_ROLE_OPTIONS: list[str] = ["solo", "member", "leader"]
 
 DIAGNOSTIC_STATUS_OPTIONS: list[str] = [
-    "unknown",
     "healthy",
     "weak_wifi",
     "network_reboot",
@@ -116,9 +116,12 @@ class MultiroomRoleSensor(UrbanearsEntity, SensorEntity):
         super().__init__(coordinator, key="multiroom_role")
 
     @property
-    def native_value(self) -> str:
+    def native_value(self) -> str | None:
         """Return the current multiroom role."""
-        return self.coordinator.group_role_name
+        if self.coordinator.int_value(NODE_GROUP_STATE) is None:
+            return None
+        role = self.coordinator.group_role_name
+        return role if role in MULTIROOM_ROLE_OPTIONS else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -140,8 +143,10 @@ class CrashReportsCountSensor(UrbanearsEntity, SensorEntity):
         super().__init__(coordinator, key="crash_reports")
 
     @property
-    def native_value(self) -> int:
+    def native_value(self) -> int | None:
         """Return the count of stored crash reports."""
+        if self.coordinator.last_diagnostics_run is None:
+            return None
         return self.coordinator.incidents_count
 
 
@@ -156,10 +161,12 @@ class DiagnosticStatusSensor(UrbanearsEntity, SensorEntity):
         super().__init__(coordinator, key="diagnostic_status")
 
     @property
-    def native_value(self) -> str:
+    def native_value(self) -> str | None:
         """Return the highest-severity diagnostic status."""
-        status = str(self.coordinator.diagnostics_summary.get("status", "unknown"))
-        return status if status in DIAGNOSTIC_STATUS_OPTIONS else "unknown"
+        status = self.coordinator.diagnostics_summary.get("status")
+        if isinstance(status, str) and status in DIAGNOSTIC_STATUS_OPTIONS:
+            return status
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

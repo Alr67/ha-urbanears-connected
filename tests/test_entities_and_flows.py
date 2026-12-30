@@ -216,13 +216,14 @@ async def test_selects_switch_buttons_text_and_sensors(hass, config_entry, coord
 
 
 async def test_provisioning_end_to_end_rsa(fake_speaker, speaker_server):
-    """SpeakerProvisioner scans networks and RSA-encrypts Wi-Fi passphrase."""
+    """SpeakerProvisioner scans networks and RSA-encrypts Wi-Fi passphrase (PEM & hex e:n)."""
     async with aiohttp.ClientSession() as session:
         provisioner = SpeakerProvisioner(
             session,
             host="127.0.0.1",
             pin=fake_speaker.pin,
             port=speaker_server.port,
+            allow_loopback=True,
         )
         identity = await provisioner.identify()
         assert identity["model"] == "Baggen"
@@ -230,12 +231,24 @@ async def test_provisioning_end_to_end_rsa(fake_speaker, speaker_server):
         networks = await provisioner.scan_networks(wait_seconds=0.0)
         assert any(net["ssid"] == "HomeWiFi-24G" for net in networks)
 
+        # Verify Frontier Silicon native exponent:modulus hex public key + hex ciphertext
+        pub_nums = fake_speaker.rsa_private_key.public_key().public_numbers()
+        e_hex = format(pub_nums.e, "x")
+        if len(e_hex) % 2:
+            e_hex = "0" + e_hex
+        n_hex = format(pub_nums.n, "x")
+        if len(n_hex) % 2:
+            n_hex = "0" + n_hex
+        fake_speaker.nodes["netRemote.sys.rsa.publicKey"] = f"{e_hex}:{n_hex}"
+
         await provisioner.configure_wifi(
             ssid="HomeWiFi-24G",
             passphrase="super-secret-test-pass",
             friendly_name="Studio Baggen",
         )
         assert fake_speaker.decrypted_passphrase == "super-secret-test-pass"
+        assert fake_speaker.raw_passphrase is not None
+        assert all(c in "0123456789abcdef" for c in fake_speaker.raw_passphrase)
         assert fake_speaker.wlan_committed is True
         assert fake_speaker.nodes[f"netRemote.{NODE_FRIENDLY_NAME}"] == "Studio Baggen"
 

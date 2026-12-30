@@ -532,10 +532,19 @@ class FakeSpeaker:
                 self.nodes["netRemote.multiroom.group.id"] = ""
             return "FS_OK"
 
+        if node == "netRemote.nav.state":
+            val = int(raw_value)
+            self.nodes[node] = val
+            if val == 0:
+                self._nav_path = []
+                self._nav_search_term = None
+            return "FS_OK"
+
         if node == "netRemote.nav.action.navigate":
             step = int(raw_value)
             if step == NAV_ROOT:
-                self._nav_path = []
+                if self._nav_path:
+                    self._nav_path.pop()
             else:
                 self._nav_path.append(step)
             self._nav_search_term = None

@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
         "title": "Select Urbanears speaker",
@@ -29,7 +30,7 @@
       },
       "zeroconf_confirm": {
         "title": "Confirm Urbanears speaker",
-        "description": "Do you want to add **{name}** (`{host}`) to Home Assistant?",
+        "description": "Do you want to add **{name}** ({model}, `{host}`) to Home Assistant?",
         "data": {
           "pin": "PIN"
         },
@@ -39,7 +40,7 @@
       },
       "reconfigure": {
         "title": "Reconfigure Urbanears speaker",
-        "description": "Update the local IP address, hostname, or PIN for your Urbanears Connected speaker.",
+        "description": "Update the local IP address, hostname, or PIN for **{name}**.",
         "data": {
           "host": "Host",
           "pin": "PIN"
@@ -73,7 +74,7 @@
       },
       "provision_wifi": {
         "title": "Configure speaker Wi-Fi",
-        "description": "Choose the Wi-Fi network your speaker should join and optionally give it a friendly name.",
+        "description": "Choose the Wi-Fi network your **{model}** (`{host}`) should join and optionally give it a friendly name.",
         "data": {
           "ssid": "Wi-Fi network (SSID)",
           "passphrase": "Wi-Fi password",
@@ -99,7 +100,8 @@
       "reconfigure_successful": "Speaker configuration updated successfully.",
       "reauth_successful": "Speaker PIN updated successfully.",
       "wrong_device": "The speaker at this address does not match the original device.",
-      "provisioned": "Wi-Fi settings have been sent to the speaker. Reconnect to your home network; Home Assistant will discover the speaker automatically once it joins.",
+      "provisioned": "Wi-Fi settings for **{ssid}** have been sent to **{name}**. Reconnect to your home network; Home Assistant will discover the speaker automatically once it joins.",
+      "not_configured": "This speaker is not configured in Home Assistant yet.",
       "cannot_connect": "Failed to connect to the speaker."
     }
   },
@@ -162,8 +164,7 @@
         "state": {
           "solo": "Solo",
           "member": "Member",
-          "leader": "Leader",
-          "unknown": "Unknown"
+          "leader": "Leader"
         }
       },
       "crash_reports": {
@@ -172,7 +173,6 @@
       "diagnostic_status": {
         "name": "Diagnostic status",
         "state": {
-          "unknown": "Unknown",
           "healthy": "Healthy",
           "weak_wifi": "Weak Wi-Fi",
           "network_reboot": "Network reboot",
@@ -228,7 +228,15 @@
     },
     "run_diagnostics": {
       "name": "Run diagnostics",
-      "description": "Immediately refresh Wi-Fi health metrics, Google Cast uptime, and in-memory crash report diagnostics for the speaker."
+      "description": "Immediately refresh Wi-Fi health metrics, Google Cast uptime, and in-memory crash report diagnostics for the speaker, optionally returning a redacted structured summary."
+    }
+  },
+  "selector": {
+    "setup_choice": {
+      "options": {
+        "manual": "Enter IP address manually",
+        "provision": "Set up a new speaker over Wi-Fi"
+      }
     }
   },
   "issues": {

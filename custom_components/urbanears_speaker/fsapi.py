@@ -41,6 +41,7 @@ DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=60, sock_connect=10, sock_read=10
 
 # Firmware 1.3.26 returns an empty reply for overly long GET_MULTIPLE queries (~400+ chars).
 MAX_MULTI_QUERY_LENGTH = 340
+MAX_XML_BYTES = 1 * 1024 * 1024
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_JSON_BYTES = 256 * 1024
 
@@ -50,9 +51,18 @@ NAV_WAIT_STATE = "0"
 LIST_ATTEMPTS = 4
 LIST_RETRY_DELAY = 0.5
 MAX_BROWSE_ITEMS = 200
+MAX_LIST_ITEMS = 1000
 
 _ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_REPORT_PATH = re.compile(r"/fsir/[\w-]+/[\w-]+\.tar\.gz")
+_REPORT_PATH = re.compile(r"/fsir/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.tar\.gz")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_FORBIDDEN_HOST_CHARS = frozenset("@:/?#")
+_RFC1123_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_LOCAL_HOST_RE = re.compile(
+    rf"^(?:{_RFC1123_LABEL}|(?:{_RFC1123_LABEL}\.)+local)$",
+    re.IGNORECASE,
+)
+_BARE_HEX_INT_RE = re.compile(r"^0x[0-9a-f]+$", re.IGNORECASE)
 
 type FsValue = int | str | None
 
@@ -98,19 +108,67 @@ class NavItem:
         return self.item_type == 2
 
 
-def validate_local_host(host: str) -> str:
-    """Validate that a host is a private/local IPv4 or local hostname."""
+def validate_local_host(host: str, *, allow_loopback: bool = False) -> str:
+    """Validate that a host is a private/local IP address or local hostname."""
     cleaned = host.strip()
     if not cleaned:
         raise FsApiError("Host cannot be empty")
+
+    bracketed = cleaned.startswith("[") and cleaned.endswith("]")
+    candidate = cleaned[1:-1] if bracketed else cleaned
+    if "%" in candidate:
+        raise FsApiError("Invalid host")
+
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None
     try:
-        addr = ipaddress.IPv4Address(cleaned)
+        addr = ipaddress.ip_address(candidate)
     except ValueError:
-        # Allow local hostnames such as speaker.local
+        addr = None
+
+    if addr is not None:
+        if bracketed and addr.version != 6:
+            raise FsApiError("Bracketed host syntax is only valid for IPv6 addresses")
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if addr.is_loopback:
+            if not allow_loopback:
+                raise FsApiError("Loopback hosts are not allowed")
+            return str(addr)
+        if (
+            not addr.is_private
+            or addr.is_link_local
+            or addr.is_unspecified
+            or addr.is_multicast
+            or addr.is_reserved
+        ):
+            raise FsApiError("Only speakers on a private local network are supported")
+        return str(addr)
+
+    if bracketed:
+        raise FsApiError("Invalid host")
+    if any(ch in _FORBIDDEN_HOST_CHARS or ch.isspace() for ch in cleaned):
+        raise FsApiError("Invalid characters in host")
+
+    lower = cleaned.lower()
+    if lower == "localhost":
+        if not allow_loopback:
+            raise FsApiError("Loopback hosts are not allowed")
         return cleaned
-    if not addr.is_private or addr.is_link_local or addr.is_unspecified:
-        raise FsApiError("Only speakers on a private local network are supported")
+
+    if lower.isdigit() or _BARE_HEX_INT_RE.fullmatch(lower):
+        raise FsApiError("Numeric hostnames are not supported")
+
+    if len(cleaned) > 253 or not _LOCAL_HOST_RE.fullmatch(cleaned):
+        raise FsApiError(
+            "Only local hostnames (single label or .local) and private IPs are supported"
+        )
     return cleaned
+
+
+def _validate_port(port: int, name: str) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise FsApiError(f"Invalid {name}: {port}")
+    return port
 
 
 def estimate_rssi_dbm(percent: int) -> int:
@@ -131,8 +189,18 @@ def _parse_typed_value(value_el: Element | None) -> FsValue:
         return None
     typed = value_el[0]
     text = typed.text or ""
-    if typed.tag in ("c8_array", "array"):
+    if typed.tag == "c8_array":
         return text.strip()
+    if typed.tag == "array":
+        raw = text.strip()
+        if raw and len(raw) % 2 == 0 and all(ch in _HEX_CHARS for ch in raw):
+            try:
+                decoded = bytes.fromhex(raw).decode("utf-8")
+            except ValueError:
+                return raw
+            if all(ch.isprintable() for ch in decoded):
+                return decoded
+        return raw
     try:
         return int(text)
     except ValueError:
@@ -170,26 +238,32 @@ class UrbanearsApi:
         *,
         port: int = DEFAULT_PORT,
         cast_port: int = CAST_PORT,
+        allow_loopback: bool = False,
     ) -> None:
         self._session = session
-        self.host = validate_local_host(host)
+        self.host = validate_local_host(host, allow_loopback=allow_loopback)
         self.pin = pin
-        self.port = port
-        self.cast_port = cast_port
+        self.port = _validate_port(port, "port")
+        self.cast_port = _validate_port(cast_port, "cast_port")
         # The speaker's embedded HTTP server handles sequential requests much more reliably.
         self._request_lock = asyncio.Lock()
         # Internet radio directory browsing uses stateful navigation on the speaker.
         self._nav_lock = asyncio.Lock()
 
     @property
+    def _url_host(self) -> str:
+        """Return host formatted for URL authority (bracketed if IPv6)."""
+        return f"[{self.host}]" if ":" in self.host else self.host
+
+    @property
     def base_url(self) -> str:
         """Return the base HTTP URL for FSAPI and incident downloads."""
-        return f"http://{self.host}:{self.port}"
+        return f"http://{self._url_host}:{self.port}"
 
     @property
     def cast_url(self) -> str:
         """Return the base HTTP URL for Google Cast eureka_info."""
-        return f"http://{self.host}:{self.cast_port}"
+        return f"http://{self._url_host}:{self.cast_port}"
 
     async def _fetch_text(self, path: str) -> str:
         """Fetch an FSAPI URL without re-encoding percent escapes."""
@@ -205,7 +279,12 @@ class UrbanearsApi:
                         raise FsApiConnectionError(
                             f"Unexpected HTTP status {response.status}"
                         )
-                    return (await response.read()).decode("utf-8", "replace")
+                    buf = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        buf += chunk
+                        if len(buf) > MAX_XML_BYTES:
+                            raise FsApiError("FSAPI response exceeded size limit")
+                    return buf.decode("utf-8", "replace")
             except (aiohttp.ClientError, TimeoutError) as err:
                 raise FsApiConnectionError(
                     f"Cannot reach speaker: {err or type(err).__name__}"
@@ -259,36 +338,45 @@ class UrbanearsApi:
         """Read multiple nodes using length-safe GET_MULTIPLE batches."""
         node_list = list(nodes)
         results: dict[str, FsValue] = {}
-        chunk: list[tuple[str, str]] = []
-        chunk_len = 0
+        pin_len = len(f"pin={quote(self.pin, safe='')}")
+        chunk: list[tuple[str, str, str]] = []
+        chunk_len = pin_len
 
         async def _flush() -> None:
             nonlocal chunk, chunk_len
             if not chunk:
                 return
-            query = "".join(f"&node={full}" for _, full in chunk)
+            query = "".join(f"&node={quoted_full}" for _, _, quoted_full in chunk)
             root = await self._request_xml("GET_MULTIPLE", query)
-            # Map responses back by their full node name.
+            if root.tag != "fsapiGetMultipleResponse":
+                status = root.findtext("status")
+                raise FsApiError(
+                    f"Unexpected GET_MULTIPLE response ({root.tag}): {status or 'unknown'}",
+                    status=status,
+                )
+            # Map responses back by their normalized full node name.
             by_full: dict[str, FsValue] = {}
             for resp in root.findall("fsapiResponse"):
                 resp_node = resp.findtext("node")
                 if not resp_node:
                     continue
+                norm_node = resp_node.strip().lower()
                 if resp.findtext("status") == "FS_OK":
-                    by_full[resp_node] = _parse_typed_value(resp.find("value"))
+                    by_full[norm_node] = _parse_typed_value(resp.find("value"))
                 else:
-                    by_full[resp_node] = None
-            for orig, full in chunk:
-                results[orig] = by_full.get(full)
+                    by_full[norm_node] = None
+            for orig, full, _ in chunk:
+                results[orig] = by_full.get(full.strip().lower())
             chunk = []
-            chunk_len = 0
+            chunk_len = pin_len
 
         for orig in node_list:
             full = _qualify_node(orig)
-            part_len = len(full) + 6  # "&node="
+            quoted_full = quote(full, safe=".")
+            part_len = len(quoted_full) + 6  # "&node="
             if chunk and chunk_len + part_len > MAX_MULTI_QUERY_LENGTH:
                 await _flush()
-            chunk.append((orig, full))
+            chunk.append((orig, full, quoted_full))
             chunk_len += part_len
 
         await _flush()
@@ -302,17 +390,22 @@ class UrbanearsApi:
         limit: int | None = None,
     ) -> list[tuple[int, dict[str, FsValue]]]:
         """Read a paginated FSAPI list node."""
+        if max_items <= 0:
+            raise ValueError("max_items must be positive")
+        if limit is not None and limit <= 0:
+            return []
+
         full_node = _qualify_node(node)
+        effective_limit = MAX_LIST_ITEMS if limit is None else limit
         collected: list[tuple[int, dict[str, FsValue]]] = []
+        seen_keys: set[int] = set()
         start_key = -1
 
         while True:
-            page_size = max_items
-            if limit is not None:
-                remaining = limit - len(collected)
-                if remaining <= 0:
-                    break
-                page_size = min(page_size, remaining)
+            remaining = effective_limit - len(collected)
+            if remaining <= 0:
+                break
+            page_size = min(max_items, remaining)
 
             root: Element | None = None
             for attempt in range(LIST_ATTEMPTS):
@@ -340,10 +433,22 @@ class UrbanearsApi:
             items, list_end = _parse_list_items(root)
             if not items:
                 break
-            collected.extend(items)
-            if list_end or (limit is not None and len(collected) >= limit):
+            new_items = [
+                (key, fields) for key, fields in items if key not in seen_keys
+            ]
+            if not new_items:
                 break
-            start_key = items[-1][0]
+            for key, _ in new_items:
+                seen_keys.add(key)
+            collected.extend(new_items)
+            last_key = items[-1][0]
+            if (
+                list_end
+                or len(collected) >= effective_limit
+                or last_key <= start_key
+            ):
+                break
+            start_key = last_key
 
         return collected
 
@@ -353,6 +458,7 @@ class UrbanearsApi:
         """Return stored presets keyed by 0-based slot index (0..6)."""
         async with self._nav_lock:
             await self.set(NODE_NAV_STATE, 1)
+            await self._wait_nav_ready()
             raw_items = await self.get_list(NODE_NAV_PRESETS, max_items=20)
         presets: dict[int, dict[str, Any]] = {}
         for key, fields in raw_items:
@@ -361,7 +467,7 @@ class UrbanearsApi:
                 presets[key] = {
                     "name": name,
                     "type": fields.get("type"),
-                    "artwork": fields.get("artworkUrl") or fields.get("blob"),
+                    "artwork": fields.get("artworkUrl") or None,
                 }
         return presets
 
@@ -396,13 +502,22 @@ class UrbanearsApi:
             if status is None or str(status) in NAV_READY_STATES:
                 return
             if str(status) != NAV_WAIT_STATE:
-                return
+                raise FsApiError(
+                    f"Navigation error status: {status}",
+                    status=str(status),
+                )
             await asyncio.sleep(0.25)
+        raise FsApiError("Navigation timed out")
 
     async def _navigate_to(self, path: list[int], search_term: str | None = None) -> None:
         """Reset navigation to root and walk a folder path."""
+        try:
+            await self.set(NODE_NAV_STATE, 0)
+        except (FsApiAuthError, FsApiConnectionError):
+            raise
+        except FsApiError:
+            pass
         await self.set(NODE_NAV_STATE, 1)
-        await self.set(NODE_NAV_NAVIGATE, NAV_ROOT)
         await self._wait_nav_ready()
         for step in path:
             await self.set(NODE_NAV_NAVIGATE, step)
@@ -492,7 +607,8 @@ class UrbanearsApi:
 
     async def get_nav_num_items(self) -> int | None:
         """Return item count of the current navigation folder, if available."""
-        value = await self.get_optional(NODE_NAV_NUM_ITEMS)
+        async with self._nav_lock:
+            value = await self.get_optional(NODE_NAV_NUM_ITEMS)
         return value if isinstance(value, int) else None
 
     # Telemetry & Incident Reports
@@ -513,6 +629,8 @@ class UrbanearsApi:
         """Return stored crash report descriptors, newest first."""
         try:
             items = await self.get_list(NODE_INCIDENT_REPORTS_FULL, max_items=10)
+        except (FsApiAuthError, FsApiConnectionError):
+            raise
         except FsApiError:
             return []
         reports = [fields for _, fields in items]

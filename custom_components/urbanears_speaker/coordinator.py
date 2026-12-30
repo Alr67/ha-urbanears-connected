@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import logging
@@ -13,8 +14,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
-from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -70,7 +70,6 @@ from .const import (
     NODE_VOLUME_STEPS,
     PRESET_REFRESH_SECONDS,
     SCAN_INTERVAL,
-    SIGNAL_GROUP_CHANGED,
     SOURCE_LABELS,
     WEAK_SIGNAL_DBM,
 )
@@ -221,10 +220,27 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             "reports": [],
         }
         self.last_diagnostics_run: datetime | None = None
-        self._last_preset_refresh: float = 0.0
-        self._last_health_refresh: float = 0.0
+        self._last_preset_refresh: float | None = None
+        self._last_health_refresh: float | None = None
+        self._was_on: bool = False
+        self._prev_uptime_seconds: int | None = None
+        self._last_friendly_name: str = entry.title
+        self._group_lock = asyncio.Lock()
+        self._health_lock = asyncio.Lock()
         self._health_task: asyncio.Task[Any] | None = None
         self._poll_nodes: tuple[str, ...] = POLLED_NODES
+
+    async def async_shutdown(self) -> None:
+        """Cancel periodic updates and any running background health task."""
+        parent_shutdown = getattr(super(), "async_shutdown", None)
+        if callable(parent_shutdown):
+            await parent_shutdown()
+        task = self._health_task
+        self._health_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     async def _async_setup(self) -> None:
         """Fetch device identity, capabilities, and static options once."""
@@ -243,8 +259,26 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
                 )
             )
             raw_modes = await self.api.get_list(NODE_VALID_MODES, max_items=20)
-            raw_eq_presets = await self.api.get_list(NODE_EQ_PRESETS, max_items=20)
-            raw_eq_bands = await self.api.get_list(NODE_EQ_BANDS, max_items=10)
+            try:
+                raw_eq_presets = await self.api.get_list(NODE_EQ_PRESETS, max_items=20)
+            except (FsApiAuthError, FsApiConnectionError):
+                raise
+            except FsApiError:
+                _LOGGER.debug(
+                    "Speaker does not expose %s; continuing without EQ presets",
+                    NODE_EQ_PRESETS,
+                )
+                raw_eq_presets = []
+            try:
+                raw_eq_bands = await self.api.get_list(NODE_EQ_BANDS, max_items=10)
+            except (FsApiAuthError, FsApiConnectionError):
+                raise
+            except FsApiError:
+                _LOGGER.debug(
+                    "Speaker does not expose %s; continuing without EQ bands",
+                    NODE_EQ_BANDS,
+                )
+                raw_eq_bands = []
         except FsApiAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except FsApiError as err:
@@ -280,8 +314,10 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             )
 
         led_val = static.get(NODE_LED_INTENSITY)
-        led_supported = isinstance(led_val, int)
         raw_led_steps = static.get(NODE_LED_INTENSITY_STEPS)
+        led_supported = isinstance(led_val, int) or (
+            isinstance(raw_led_steps, int) and raw_led_steps > 1
+        )
         led_steps = (
             raw_led_steps
             if isinstance(raw_led_steps, int) and raw_led_steps > 1
@@ -295,7 +331,11 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             else 33
         )
 
-        radio_id = str(static.get(NODE_RADIO_ID) or self.config_entry.unique_id or self.config_entry.entry_id)
+        radio_id = str(
+            self.config_entry.unique_id
+            or static.get(NODE_RADIO_ID)
+            or self.config_entry.entry_id
+        )
 
         self.info = SpeakerInfo(
             friendly_name=str(static.get(NODE_FRIENDLY_NAME) or self.config_entry.title),
@@ -313,6 +353,7 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             eq_presets=tuple(eq_presets),
             eq_bands=tuple(eq_bands),
         )
+        self._last_friendly_name = self.info.friendly_name
 
         extra_nodes: list[str] = list(POLLED_NODES)
         for band in eq_bands:
@@ -331,21 +372,52 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         except FsApiError as err:
             raise UpdateFailed(str(err)) from err
 
+        raw_name = data.get(NODE_FRIENDLY_NAME)
+        if isinstance(raw_name, str) and raw_name.strip():
+            new_name = raw_name.strip()
+            if new_name != self._last_friendly_name:
+                self._last_friendly_name = new_name
+                dev_reg = dr.async_get(self.hass)
+                get_device = getattr(dev_reg, "async_get_device", None)
+                update_device = getattr(dev_reg, "async_update_device", None)
+                if callable(get_device) and callable(update_device):
+                    device = get_device(identifiers={(DOMAIN, self.info.radio_id)})
+                    if device is not None and getattr(device, "name", None) != new_name:
+                        update_device(device.id, name=new_name)
+
         now = time.monotonic()
+        is_on = data.get(NODE_POWER) == 1
+        woke_up = is_on and not self._was_on
+        self._was_on = is_on
 
-        if now - self._last_preset_refresh >= PRESET_REFRESH_SECONDS:
+        if (
+            self._last_preset_refresh is None
+            or now - self._last_preset_refresh >= PRESET_REFRESH_SECONDS
+            or (woke_up and not self.presets)
+        ):
             self._last_preset_refresh = now
-            await self._async_refresh_presets_and_peers(
-                is_on=(data.get(NODE_POWER) == 1)
-            )
+            await self._async_refresh_presets_and_peers(is_on=is_on)
 
-        if now - self._last_health_refresh >= HEALTH_REFRESH_SECONDS:
+        if (
+            self._last_health_refresh is None
+            or now - self._last_health_refresh >= HEALTH_REFRESH_SECONDS
+        ):
             self._last_health_refresh = now
             # Run crash-report downloads in the background so startup and 5s polls never block.
             if self._health_task is None or self._health_task.done():
-                self._health_task = self.hass.async_create_task(
-                    self._async_background_health_refresh(dict(data))
+                create_bg_task = getattr(
+                    self.config_entry, "async_create_background_task", None
                 )
+                if callable(create_bg_task):
+                    self._health_task = create_bg_task(
+                        self.hass,
+                        self._async_background_health_refresh(dict(data)),
+                        name=f"{DOMAIN}_health_{self.config_entry.entry_id}",
+                    )
+                else:
+                    self._health_task = self.hass.async_create_task(
+                        self._async_background_health_refresh(dict(data))
+                    )
 
         return data
 
@@ -398,60 +470,76 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         force_reports: bool = False,
     ) -> dict[str, Any]:
         """Refresh Cast uptime and optionally analyze stored crash reports."""
-        uptime = await self.api.get_uptime()
-        self.uptime_seconds = uptime
-        if uptime is not None:
-            candidate = datetime.now(UTC) - timedelta(seconds=uptime)
-            # Avoid recorder noise from ±1-2s polling jitter when the speaker hasn't rebooted.
-            if (
-                self.last_restart is None
-                or abs((candidate - self.last_restart).total_seconds()) > 10
-            ):
-                self.last_restart = candidate
-        else:
-            self.last_restart = None
-
-        scan_reports = force_reports or self.config_entry.options.get(
-            CONF_SCAN_CRASH_REPORTS, DEFAULT_SCAN_CRASH_REPORTS
-        )
-
-        data_source = latest_data if latest_data is not None else (self.data or {})
-        raw_rssi = data_source.get(NODE_RSSI)
-        current_dbm = estimate_rssi_dbm(raw_rssi) if isinstance(raw_rssi, int) else None
-
-        if not scan_reports:
-            return self.diagnostics_summary
-
-        incidents = await self.api.get_incidents()
-        self.incidents_count = len(incidents)
-        parsed_reports: list[dict[str, Any]] = []
-
-        for incident in incidents[:5]:
-            entry: dict[str, Any] = {
-                "time": format_iso_utc(
-                    incident.get("time")
-                    if isinstance(incident.get("time"), (int, float))
-                    else None
+        async with self._health_lock:
+            uptime = await self.api.get_uptime()
+            self.uptime_seconds = uptime
+            if uptime is not None:
+                candidate = datetime.now(UTC) - timedelta(seconds=uptime)
+                rebooted = (
+                    self._prev_uptime_seconds is not None
+                    and uptime < self._prev_uptime_seconds
                 )
-            }
-            try:
-                blob = await self.api.download_incident(incident)
-                entry |= await self.hass.async_add_executor_job(
-                    analyse_incident_archive, blob
-                )
-            except (FsApiError, ReportParseError) as err:
-                entry["error"] = str(err)
-            parsed_reports.append(entry)
+                # Avoid recorder noise from polling jitter when the speaker hasn't rebooted.
+                if (
+                    self.last_restart is None
+                    or rebooted
+                    or abs((candidate - self.last_restart).total_seconds()) > 60
+                ):
+                    self.last_restart = candidate
+                self._prev_uptime_seconds = uptime
 
-        summary = summarize_diagnostics(
-            parsed_reports,
-            current_rssi_dbm=current_dbm,
-            weak_threshold_dbm=WEAK_SIGNAL_DBM,
-        )
-        self.diagnostics_summary = summary
-        self.last_diagnostics_run = datetime.now(UTC)
-        self._sync_repair_issues(summary, current_dbm)
-        return summary
+            scan_reports = force_reports or self.config_entry.options.get(
+                CONF_SCAN_CRASH_REPORTS, DEFAULT_SCAN_CRASH_REPORTS
+            )
+
+            data_source = latest_data if latest_data is not None else (self.data or {})
+            raw_rssi = data_source.get(NODE_RSSI)
+            current_dbm = estimate_rssi_dbm(raw_rssi) if isinstance(raw_rssi, int) else None
+
+            if not scan_reports:
+                summary = summarize_diagnostics(
+                    [],
+                    current_rssi_dbm=current_dbm,
+                    weak_threshold_dbm=WEAK_SIGNAL_DBM,
+                )
+                self.diagnostics_summary = summary
+                self._sync_repair_issues(summary, current_dbm)
+                return summary
+
+            incidents = await self.api.get_incidents()
+            self.incidents_count = len(incidents)
+            parsed_reports: list[dict[str, Any]] = []
+
+            for incident in incidents[:5]:
+                entry: dict[str, Any] = {
+                    "time": format_iso_utc(
+                        incident.get("time")
+                        if isinstance(incident.get("time"), (int, float))
+                        else None
+                    )
+                }
+                try:
+                    blob = await self.api.download_incident(incident)
+                    entry |= await self.hass.async_add_executor_job(
+                        analyse_incident_archive, blob
+                    )
+                except (FsApiError, ReportParseError) as err:
+                    msg = str(err)
+                    if not msg or (self.api.host and self.api.host in msg):
+                        entry["error"] = "Failed to download or parse crash report"
+                    else:
+                        entry["error"] = msg
+                parsed_reports.append(entry)
+
+            summary = summarize_diagnostics(
+                parsed_reports,
+                current_rssi_dbm=current_dbm,
+                weak_threshold_dbm=WEAK_SIGNAL_DBM,
+            )
+            self.diagnostics_summary = summary
+            self.last_diagnostics_run = datetime.now(UTC)
+            self._sync_repair_issues(summary, current_dbm)
+            return summary
 
     def _sync_repair_issues(
         self, summary: dict[str, Any], current_dbm: int | None
@@ -479,7 +567,7 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
                 translation_placeholders={
                     "name": self.text_value(NODE_FRIENDLY_NAME)
                     or self.info.friendly_name,
-                    "rssi_dbm": str(current_dbm) if current_dbm is not None else "unknown",
+                    "rssi_dbm": str(current_dbm) if current_dbm is not None else "—",
                 },
             )
         else:
@@ -607,7 +695,8 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
 
     async def async_wake(self) -> None:
         """Power on the speaker if it is currently in standby."""
-        if not self.is_on:
+        power = await self.api.get_optional(NODE_POWER)
+        if power != 1:
             await self.api.set(NODE_POWER, 1)
 
     async def async_activate_mode(self, mode_id: str) -> None:
@@ -616,7 +705,8 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         if mode is None or not mode.selectable:
             raise HomeAssistantError(f"Mode '{mode_id}' cannot be selected remotely")
         await self.async_wake()
-        if self.int_value(NODE_MODE) != mode.key:
+        current_mode = await self.api.get_optional(NODE_MODE)
+        if current_mode != mode.key:
             await self.api.set(NODE_MODE, mode.key)
 
     async def async_set_eq_preset(self, label: str) -> None:
@@ -686,14 +776,14 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
 
         await self.async_run(_delete)
 
-    async def async_read_group_role(self) -> int:
+    async def async_read_group_role(self) -> int | None:
         """Read the speaker's live multiroom group role directly from FSAPI."""
         val = await self.api.get_optional(NODE_GROUP_STATE)
-        return val if isinstance(val, int) else GROUP_SOLO
+        return val if isinstance(val, int) else None
 
     async def _async_wait_group_role(
-        self, predicate: Callable[[int], bool], *, timeout: float = 6.0
-    ) -> int:
+        self, predicate: Callable[[int | None], bool], *, timeout: float = 6.0
+    ) -> int | None:
         deadline = time.monotonic() + timeout
         role = await self.async_read_group_role()
         while not predicate(role) and time.monotonic() < deadline:
@@ -701,29 +791,41 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
             role = await self.async_read_group_role()
         return role
 
+    async def _async_set_multi_unlocked(self, multi: bool) -> None:
+        current = await self.async_read_group_role()
+        if current is not None:
+            is_grouped = current != GROUP_SOLO
+            if is_grouped == multi:
+                return
+        await self.api.set(NODE_GROUP_SINGLE, 1 if multi else 0)
+        predicate = lambda r: r is not None and (r != GROUP_SOLO) == multi
+        role = await self._async_wait_group_role(predicate, timeout=6.0)
+        if not predicate(role):
+            raise HomeAssistantError(
+                "Speaker did not finish changing multiroom group state"
+            )
+
     async def async_set_multi(self, multi: bool) -> None:
         """Toggle the speaker's Multiroom (SOLO/MULTI) state."""
-        current = await self.async_read_group_role()
-        is_grouped = current != GROUP_SOLO
-        if is_grouped == multi:
-            return
-        await self.api.set(NODE_GROUP_SINGLE, 1 if multi else 0)
-        await self._async_wait_group_role(
-            lambda r: (r != GROUP_SOLO) == multi, timeout=6.0
-        )
-        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+        async with self._group_lock:
+            await self._async_set_multi_unlocked(multi)
 
     async def async_lead_group(self) -> None:
         """Ensure this speaker becomes the Multiroom group leader."""
-        role = await self.async_read_group_role()
-        if role == GROUP_LEADER:
-            return
-        if role != GROUP_SOLO:
-            await self.async_set_multi(False)
-            await asyncio.sleep(0.5)
-        await self.api.set(NODE_GROUP_SINGLE, 1)
-        await self._async_wait_group_role(lambda r: r == GROUP_LEADER, timeout=6.0)
-        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+        async with self._group_lock:
+            role = await self.async_read_group_role()
+            if role == GROUP_LEADER:
+                return
+            if role != GROUP_SOLO:
+                await self._async_set_multi_unlocked(False)
+                await asyncio.sleep(0.5)
+            await self.api.set(NODE_GROUP_SINGLE, 1)
+            predicate = lambda r: r == GROUP_LEADER
+            final_role = await self._async_wait_group_role(predicate, timeout=6.0)
+            if not predicate(final_role):
+                raise HomeAssistantError(
+                    "Speaker did not finish changing multiroom group state"
+                )
 
     async def async_run_diagnostics(self, *, force: bool = True) -> dict[str, Any]:
         """Run crash report & Wi-Fi diagnostics now and notify all entities."""

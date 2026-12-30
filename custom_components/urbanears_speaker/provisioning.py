@@ -12,13 +12,14 @@ import asyncio
 import base64
 import binascii
 import logging
+import time
 from typing import Any
 
 import aiohttp
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey, RSAPublicNumbers
 
 from .const import (
     DEFAULT_PIN,
@@ -40,11 +41,14 @@ DEFAULT_SETUP_HOSTS: tuple[str, ...] = ("192.168.1.1", "10.10.10.1")
 DEFAULT_SETUP_HOST: str = DEFAULT_SETUP_HOSTS[0]
 
 NODE_RSA_PUBLIC_KEY = "sys.rsa.publicKey"
+NODE_RSA_STATUS = "sys.rsa.status"
 NODE_WLAN_SCAN = "sys.net.wlan.scan"
 NODE_WLAN_SCAN_LIST = "sys.net.wlan.scanList"
 NODE_WLAN_SELECT_AP = "sys.net.wlan.selectAP"
 NODE_WLAN_SET_PASSPHRASE = "sys.net.wlan.setPassphrase"
 NODE_NET_COMMIT_CHANGES = "sys.net.commitChanges"
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 _SECURITY_LABELS: dict[int, str] = {
     0: "Open",
@@ -59,8 +63,13 @@ class ProvisioningError(Exception):
     """Raised when speaker Wi-Fi provisioning fails."""
 
 
+def _is_hex(text: str) -> bool:
+    """Return True if text is a non-empty hexadecimal string."""
+    return bool(text) and all(ch in _HEX_CHARS for ch in text)
+
+
 def _load_rsa_public_key(public_key_hex_or_b64: str) -> RSAPublicKey:
-    """Load an RSA public key from PEM, hex-encoded DER, or base64-encoded DER."""
+    """Load an RSA public key from Frontier raw hex e:n, PEM, hex DER, or base64 DER."""
     cleaned = public_key_hex_or_b64.strip()
     if not cleaned:
         raise ProvisioningError("Speaker returned an empty RSA public key")
@@ -73,37 +82,53 @@ def _load_rsa_public_key(public_key_hex_or_b64: str) -> RSAPublicKey:
             raise ProvisioningError(f"Invalid PEM RSA public key: {err}") from err
     else:
         compact = "".join(cleaned.split())
-        der_candidates: list[bytes] = []
 
-        # Try hex-encoded DER first when the payload is strictly hexadecimal.
-        hex_candidate = compact.replace(":", "")
-        if len(hex_candidate) % 2 == 0 and all(
-            ch in "0123456789abcdefABCDEF" for ch in hex_candidate
-        ):
-            try:
-                der_candidates.append(bytes.fromhex(hex_candidate))
-            except ValueError:
-                pass
-
-        # Also try base64-encoded DER (handling missing padding gracefully).
-        padded_b64 = compact + ("=" * (-len(compact) % 4))
-        try:
-            der_candidates.append(base64.b64decode(padded_b64, validate=True))
-        except (binascii.Error, ValueError):
-            pass
-
-        last_err: Exception | None = None
-        for der_bytes in der_candidates:
-            try:
-                key = serialization.load_der_public_key(der_bytes)
-                break
-            except (ValueError, TypeError, UnsupportedAlgorithm) as err:
-                last_err = err
+        # Detect Frontier Silicon's native raw hex exponent:modulus format before
+        # stripping colons for DER parsing.
+        if compact.count(":") == 1:
+            part_a, part_b = compact.split(":", 1)
+            if _is_hex(part_a) and _is_hex(part_b):
+                val_a = int(part_a, 16)
+                val_b = int(part_b, 16)
+                e, n = (val_a, val_b) if val_a < val_b else (val_b, val_a)
+                if e >= 3 and n.bit_length() >= 512:
+                    try:
+                        key = RSAPublicNumbers(e, n).public_key()
+                    except (ValueError, TypeError, UnsupportedAlgorithm) as err:
+                        raise ProvisioningError(
+                            f"Invalid raw RSA public key parameters: {err}"
+                        ) from err
 
         if key is None:
-            raise ProvisioningError(
-                f"Unable to parse speaker RSA public key: {last_err or 'invalid encoding'}"
-            ) from last_err
+            der_candidates: list[bytes] = []
+
+            # Try hex-encoded DER when the payload is strictly hexadecimal.
+            hex_candidate = compact.replace(":", "")
+            if len(hex_candidate) % 2 == 0 and _is_hex(hex_candidate):
+                try:
+                    der_candidates.append(bytes.fromhex(hex_candidate))
+                except ValueError:
+                    pass
+
+            # Also try base64-encoded DER (handling missing padding gracefully).
+            padded_b64 = compact + ("=" * (-len(compact) % 4))
+            try:
+                der_candidates.append(base64.b64decode(padded_b64, validate=True))
+            except (binascii.Error, ValueError):
+                pass
+
+            last_err: Exception | None = None
+            for der_bytes in der_candidates:
+                try:
+                    key = serialization.load_der_public_key(der_bytes)
+                    break
+                except (ValueError, TypeError, UnsupportedAlgorithm) as err:
+                    last_err = err
+
+            if key is None:
+                raise ProvisioningError(
+                    f"Unable to parse speaker RSA public key: {last_err or 'invalid encoding'}"
+                ) from last_err
 
     if not isinstance(key, RSAPublicKey):
         raise ProvisioningError("Speaker public key is not an RSA key")
@@ -114,9 +139,9 @@ def _load_rsa_public_key(public_key_hex_or_b64: str) -> RSAPublicKey:
 def encrypt_passphrase(public_key_hex_or_b64: str, passphrase: str) -> str:
     """Encrypt a Wi-Fi passphrase using the speaker's RSA public key (PKCS1v15).
 
-    Accepts PEM, hex-encoded DER, or base64-encoded DER from ``sys.rsa.publicKey``
-    and returns a base64-encoded ciphertext string suitable for
-    ``sys.net.wlan.setPassphrase``.
+    Accepts Frontier raw hex ``exponent:modulus``, PEM, hex-encoded DER, or
+    base64-encoded DER from ``sys.rsa.publicKey`` and returns a lowercase
+    hex-encoded ciphertext string suitable for ``sys.net.wlan.setPassphrase``.
     """
     public_key = _load_rsa_public_key(public_key_hex_or_b64)
     try:
@@ -126,7 +151,7 @@ def encrypt_passphrase(public_key_hex_or_b64: str, passphrase: str) -> str:
         )
     except (ValueError, TypeError, UnsupportedAlgorithm) as err:
         raise ProvisioningError(f"Failed to encrypt Wi-Fi passphrase: {err}") from err
-    return base64.b64encode(ciphertext).decode("ascii")
+    return ciphertext.hex()
 
 
 def _decode_scan_ssid(raw: Any) -> str:
@@ -150,19 +175,28 @@ def _decode_scan_ssid(raw: Any) -> str:
 
 def _format_security(fields: dict[str, Any]) -> str:
     """Extract a readable Wi-Fi security description from scanList fields."""
-    raw = (
-        fields.get("privacy")
-        if fields.get("privacy") is not None
-        else fields.get("security")
-        if fields.get("security") is not None
-        else fields.get("encType")
-        if fields.get("encType") is not None
-        else fields.get("encryption")
-    )
-    if isinstance(raw, int):
-        return _SECURITY_LABELS.get(raw, str(raw))
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
+    for key in ("security", "encType", "authType", "encryption"):
+        raw = fields.get(key)
+        if raw is not None:
+            if isinstance(raw, int):
+                return _SECURITY_LABELS.get(raw, str(raw))
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    privacy = fields.get("privacy")
+    if privacy is not None:
+        if isinstance(privacy, int):
+            if privacy == 0:
+                return "Open"
+            if privacy == 1:
+                return "Secured"
+            return str(privacy)
+        if isinstance(privacy, str) and privacy.strip():
+            stripped = privacy.strip()
+            if stripped == "0":
+                return "Open"
+            if stripped == "1":
+                return "Secured"
+            return stripped
     return "unknown"
 
 
@@ -176,8 +210,11 @@ class SpeakerProvisioner:
         pin: str = DEFAULT_PIN,
         *,
         port: int = DEFAULT_PORT,
+        allow_loopback: bool = False,
     ) -> None:
-        self.api = UrbanearsApi(session, host, pin, port=port)
+        self.api = UrbanearsApi(
+            session, host, pin, port=port, allow_loopback=allow_loopback
+        )
 
     async def identify(self) -> dict[str, str]:
         """Read basic speaker identity in setup mode."""
@@ -203,21 +240,36 @@ class SpeakerProvisioner:
         except FsApiError as err:
             raise ProvisioningError(f"Failed to start Wi-Fi scan: {err}") from err
 
+        deadline = time.monotonic() + max(0.0, wait_seconds)
         # Wait briefly for the speaker to complete the wireless scan.
-        elapsed = 0.0
-        initial_pause = min(1.5, wait_seconds)
+        initial_pause = min(1.5, max(0.0, deadline - time.monotonic()))
         if initial_pause > 0:
             await asyncio.sleep(initial_pause)
-            elapsed += initial_pause
-        while elapsed < wait_seconds:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             state = await self.api.get_optional(NODE_WLAN_SCAN)
             if state is not None and state == 0:
                 break
-            step = min(0.5, wait_seconds - elapsed)
-            await asyncio.sleep(step)
-            elapsed += step
+            await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
-        return await self._read_scan_list()
+        # Read scanList, retrying briefly before the deadline if empty or temporarily blocked.
+        last_err: ProvisioningError | None = None
+        while True:
+            try:
+                networks = await self._read_scan_list()
+                if networks:
+                    return networks
+                last_err = None
+            except ProvisioningError as err:
+                last_err = err
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_err is not None:
+                    raise last_err
+                return []
+            await asyncio.sleep(min(0.5, remaining))
 
     async def _read_scan_list(self) -> list[dict[str, Any]]:
         """Read and normalize the speaker's current ``sys.net.wlan.scanList``."""
@@ -259,6 +311,48 @@ class SpeakerProvisioner:
             ),
         )
 
+    async def _read_rsa_public_key(self) -> str:
+        """Read the speaker's RSA public key, polling sys.rsa.status briefly if generating."""
+        deadline = time.monotonic() + 3.0
+        last_err: FsApiError | None = None
+        while True:
+            try:
+                public_key = await self.api.get(NODE_RSA_PUBLIC_KEY)
+                if isinstance(public_key, str) and public_key.strip():
+                    return public_key
+                last_err = None
+            except (FsApiAuthError, FsApiConnectionError):
+                raise
+            except FsApiError as err:
+                last_err = err
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            rsa_status = await self.api.get_optional(NODE_RSA_STATUS)
+            if rsa_status is None or rsa_status != 0:
+                if rsa_status == 1:
+                    try:
+                        public_key = await self.api.get(NODE_RSA_PUBLIC_KEY)
+                        if isinstance(public_key, str) and public_key.strip():
+                            return public_key
+                    except (FsApiAuthError, FsApiConnectionError):
+                        raise
+                    except FsApiError as err:
+                        last_err = err
+                break
+
+            await asyncio.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+        if last_err is not None:
+            raise ProvisioningError(
+                f"Speaker did not provide an RSA public key: {last_err}"
+            ) from last_err
+        raise ProvisioningError(
+            "Speaker did not provide an RSA public key for passphrase encryption"
+        )
+
     async def configure_wifi(
         self,
         ssid: str,
@@ -270,7 +364,10 @@ class SpeakerProvisioner:
         if not target_ssid:
             raise ProvisioningError("Wi-Fi network name (SSID) cannot be empty")
 
-        networks = await self._read_scan_list()
+        try:
+            networks = await self._read_scan_list()
+        except ProvisioningError:
+            networks = []
         match = next((net for net in networks if net["ssid"] == target_ssid), None)
         if match is None:
             networks = await self.scan_networks()
@@ -280,15 +377,17 @@ class SpeakerProvisioner:
                 f"Wi-Fi network '{target_ssid}' was not found in the speaker's scan list"
             )
 
+        is_open = str(match.get("security") or "").lower() == "open"
+        if not is_open and not passphrase:
+            raise ProvisioningError(
+                "A Wi-Fi passphrase is required for this secured network"
+            )
+
         try:
             await self.api.set(NODE_WLAN_SELECT_AP, match["key"])
 
-            if passphrase:
-                public_key = await self.api.get(NODE_RSA_PUBLIC_KEY)
-                if not isinstance(public_key, str) or not public_key.strip():
-                    raise ProvisioningError(
-                        "Speaker did not provide an RSA public key for passphrase encryption"
-                    )
+            if not is_open and passphrase:
+                public_key = await self._read_rsa_public_key()
                 encrypted = encrypt_passphrase(public_key, passphrase)
                 await self.api.set(NODE_WLAN_SET_PASSPHRASE, encrypted)
 

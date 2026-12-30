@@ -74,6 +74,7 @@ async def test_wrong_pin_raises_auth_error(speaker_server: TestServer) -> None:
             pin="9999",
             port=speaker_server.port,
             cast_port=speaker_server.port,
+            allow_loopback=True,
         )
         with pytest.raises(FsApiAuthError):
             await bad_api.get(NODE_POWER)
@@ -278,10 +279,14 @@ async def test_incident_download_rejects_path_traversal(
         "93.184.216.34",
         "169.254.1.10",
         "0.0.0.0",
+        "127.0.0.1",
+        "localhost",
+        "evil.com",
+        "192.168.1.1@169.254.169.254",
     ],
 )
 def test_rejects_non_private_ips(bad_host: str) -> None:
-    """Verify validate_local_host rejects public, link-local, unspecified, and empty hosts."""
+    """Verify validate_local_host rejects public, loopback, link-local, SSRF, and empty hosts."""
     with pytest.raises(FsApiError):
         validate_local_host(bad_host)
 
@@ -292,13 +297,13 @@ def test_rejects_non_private_ips(bad_host: str) -> None:
         "192.168.1.50",
         "10.0.0.12",
         "172.16.4.20",
-        "127.0.0.1",
         "baggen.local",
     ],
 )
 def test_accepts_private_ips_and_local_hostnames(good_host: str) -> None:
     """Verify validate_local_host accepts private IPv4 and local hostnames."""
     assert validate_local_host(good_host) == good_host
+    assert validate_local_host("127.0.0.1", allow_loopback=True) == "127.0.0.1"
 
 
 async def test_rsa_provisioning_nodes_on_fake_speaker(
@@ -342,6 +347,8 @@ def test_estimate_rssi_dbm() -> None:
 async def test_unreachable_speaker_raises_connection_error() -> None:
     """Verify connection failures surface as FsApiConnectionError."""
     async with aiohttp.ClientSession() as session:
-        dead_api = UrbanearsApi(session, host="127.0.0.1", port=1, cast_port=1)
+        dead_api = UrbanearsApi(
+            session, host="127.0.0.1", port=1, cast_port=1, allow_loopback=True
+        )
         with pytest.raises(FsApiConnectionError):
             await dead_api.get(NODE_POWER)

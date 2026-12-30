@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import NODE_NAV_CURRENT_PRESET, PRESET_SLOTS
+from .const import NODE_NAV_CURRENT_PRESET
 from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
@@ -22,12 +22,11 @@ async def async_setup_entry(
 ) -> None:
     """Set up equalizer and preset select entities."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        [
-            EqualizerSelect(coordinator),
-            PresetSelect(coordinator),
-        ]
-    )
+    entities: list[SelectEntity] = []
+    if coordinator.info.eq_presets:
+        entities.append(EqualizerSelect(coordinator))
+    entities.append(PresetSelect(coordinator))
+    async_add_entities(entities)
 
 
 class EqualizerSelect(UrbanearsEntity, SelectEntity):
@@ -94,8 +93,9 @@ class PresetSelect(UrbanearsEntity, SelectEntity):
         except ValueError as err:
             raise HomeAssistantError(f"Invalid preset selection '{option}'") from err
 
-        if not 1 <= slot_display <= PRESET_SLOTS:
+        slot_zero_based = slot_display - 1
+        if slot_zero_based not in self.coordinator.presets:
             raise HomeAssistantError(
-                f"Preset slot must be between 1 and {PRESET_SLOTS}"
+                f"Preset slot {slot_display} is not stored on this speaker"
             )
-        await self.coordinator.async_play_preset(slot_display - 1)
+        await self.coordinator.async_play_preset(slot_zero_based)

@@ -66,11 +66,12 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: UrbanearsConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    coordinator = getattr(entry, "runtime_data", None)
-    if isinstance(coordinator, UrbanearsCoordinator) and coordinator._health_task is not None:
-        if not coordinator._health_task.done():
-            coordinator._health_task.cancel()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        coordinator = getattr(entry, "runtime_data", None)
+        if isinstance(coordinator, UrbanearsCoordinator):
+            await coordinator.async_shutdown()
+    return unload_ok
 
 
 async def async_remove_entry(

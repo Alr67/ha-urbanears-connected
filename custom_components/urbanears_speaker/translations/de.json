@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
         "title": "Urbanears-Lautsprecher auswählen",
@@ -29,7 +30,7 @@
       },
       "zeroconf_confirm": {
         "title": "Urbanears-Lautsprecher bestätigen",
-        "description": "Möchtest du **{name}** (`{host}`) zu Home Assistant hinzufügen?",
+        "description": "Möchtest du **{name}** ({model}, `{host}`) zu Home Assistant hinzufügen?",
         "data": {
           "pin": "PIN"
         },
@@ -39,7 +40,7 @@
       },
       "reconfigure": {
         "title": "Urbanears-Lautsprecher neu konfigurieren",
-        "description": "Aktualisiere die lokale IP-Adresse, den Hostnamen oder die PIN deines Urbanears-Connected-Lautsprechers.",
+        "description": "Aktualisiere die lokale IP-Adresse, den Hostnamen oder die PIN für **{name}**.",
         "data": {
           "host": "Host",
           "pin": "PIN"
@@ -73,7 +74,7 @@
       },
       "provision_wifi": {
         "title": "Lautsprecher-WLAN konfigurieren",
-        "description": "Wähle das WLAN-Netzwerk aus, mit dem sich der Lautsprecher verbinden soll, und vergib optional einen Anzeigenamen.",
+        "description": "Wähle das WLAN-Netzwerk aus, mit dem sich dein **{model}** (`{host}`) verbinden soll, und vergib optional einen Anzeigenamen.",
         "data": {
           "ssid": "WLAN-Netzwerk (SSID)",
           "passphrase": "WLAN-Passwort",
@@ -99,7 +100,8 @@
       "reconfigure_successful": "Lautsprecher-Konfiguration erfolgreich aktualisiert.",
       "reauth_successful": "Lautsprecher-PIN erfolgreich aktualisiert.",
       "wrong_device": "Der Lautsprecher unter dieser Adresse entspricht nicht dem ursprünglichen Gerät.",
-      "provisioned": "Die WLAN-Daten wurden an den Lautsprecher gesendet. Verbinde dich wieder mit deinem Heimnetzwerk – Home Assistant erkennt den Lautsprecher automatisch, sobald er verbunden ist.",
+      "provisioned": "Die WLAN-Daten für **{ssid}** wurden an **{name}** gesendet. Verbinde dich wieder mit deinem Heimnetzwerk – Home Assistant erkennt den Lautsprecher automatisch, sobald er verbunden ist.",
+      "not_configured": "Dieser Lautsprecher ist in Home Assistant noch nicht konfiguriert.",
       "cannot_connect": "Verbindung zum Lautsprecher fehlgeschlagen."
     }
   },
@@ -162,8 +164,7 @@
         "state": {
           "solo": "Solo",
           "member": "Mitglied",
-          "leader": "Gruppe (Master)",
-          "unknown": "Unbekannt"
+          "leader": "Gruppe (Master)"
         }
       },
       "crash_reports": {
@@ -172,7 +173,6 @@
       "diagnostic_status": {
         "name": "Diagnosestatus",
         "state": {
-          "unknown": "Unbekannt",
           "healthy": "In Ordnung",
           "weak_wifi": "Schwaches WLAN",
           "network_reboot": "Netzwerk-Neustart",
@@ -228,7 +228,15 @@
     },
     "run_diagnostics": {
       "name": "Diagnose ausführen",
-      "description": "Aktualisiert sofort die WLAN-Messwerte, die Google-Cast-Betriebszeit und die speicherinterne Absturzbericht-Diagnose für den Lautsprecher."
+      "description": "Aktualisiert sofort die WLAN-Messwerte, die Google-Cast-Betriebszeit und die speicherinterne Absturzbericht-Diagnose für den Lautsprecher und gibt optional eine geschwärzte, strukturierte Zusammenfassung zurück."
+    }
+  },
+  "selector": {
+    "setup_choice": {
+      "options": {
+        "manual": "IP-Adresse manuell eingeben",
+        "provision": "Neuen Lautsprecher per WLAN einrichten"
+      }
     }
   },
   "issues": {

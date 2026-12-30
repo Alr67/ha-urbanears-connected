@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import ipaddress
 import logging
 from typing import Any
 from urllib.parse import urlparse
@@ -107,54 +108,124 @@ async def _async_discover_speakers(hass: HomeAssistant) -> list[dict[str, str]]:
         if state_change is ServiceStateChange.Added:
             names.add(name)
 
-    browser = AsyncServiceBrowser(
-        aiozc.zeroconf, _CAST_SERVICE, handlers=[_on_state_change]
-    )
+    browser: Any = None
     try:
+        browser = AsyncServiceBrowser(
+            aiozc.zeroconf, _CAST_SERVICE, handlers=[_on_state_change]
+        )
         await asyncio.sleep(_DISCOVERY_TIMEOUT)
+    except Exception:
+        return []
     finally:
-        await browser.async_cancel()
+        if browser is not None:
+            try:
+                await browser.async_cancel()
+            except Exception:
+                _LOGGER.debug(
+                    "Failed to cancel mDNS discovery browser", exc_info=True
+                )
 
     if not names:
         return []
 
-    infos = [AsyncServiceInfo(_CAST_SERVICE, name) for name in names]
-    await asyncio.gather(
-        *(info.async_request(aiozc.zeroconf, 1500) for info in infos),
-        return_exceptions=True,
-    )
+    try:
+        infos = [AsyncServiceInfo(_CAST_SERVICE, name) for name in names]
+        await asyncio.gather(
+            *(info.async_request(aiozc.zeroconf, 1500) for info in infos),
+            return_exceptions=True,
+        )
+    except Exception:
+        return []
 
     found: dict[str, dict[str, str]] = {}
     for info in infos:
-        props = {
-            (k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)): (
-                v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v or "")
-            )
-            for k, v in (info.properties or {}).items()
-        }
-        model = props.get("md", "").strip()
-        service_name = info.name.lower()
-        if not (
-            model.lower().startswith(_SUPPORTED_MODEL_PREFIXES)
-            or service_name.startswith(_SUPPORTED_MODEL_PREFIXES)
-        ):
+        try:
+            props = {
+                (
+                    k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)
+                ).lower(): (
+                    v.decode("utf-8", "replace")
+                    if isinstance(v, bytes)
+                    else str(v or "")
+                )
+                for k, v in (info.properties or {}).items()
+            }
+            model = props.get("md", "").strip()
+            service_name = info.name.lower()
+            if not (
+                model.lower().startswith(_SUPPORTED_MODEL_PREFIXES)
+                or service_name.startswith(_SUPPORTED_MODEL_PREFIXES)
+            ):
+                continue
+            addresses = info.parsed_addresses(IPVersion.V4Only)
+            host: str | None = None
+            for addr in addresses:
+                host = _validate_ipv4_host(addr)
+                if host is not None:
+                    break
+            if host is None:
+                continue
+            friendly = props.get("fn", "").strip() or model or host
+            found[host] = {
+                "host": host,
+                "name": friendly,
+                "model": model or "Urbanears Connected",
+            }
+        except Exception:
             continue
-        addresses = info.parsed_addresses(IPVersion.V4Only)
-        if not addresses:
-            continue
-        host = addresses[0]
-        friendly = props.get("fn", "").strip() or model or host
-        found[host] = {
-            "host": host,
-            "name": friendly,
-            "model": model or "Urbanears Connected",
-        }
 
     return sorted(found.values(), key=lambda item: (item["name"].casefold(), item["host"]))
 
 
 class _InvalidHostError(Exception):
     """Raised when the user supplies an invalid or non-local host."""
+
+
+def _validate_ipv4_host(host: str) -> str | None:
+    """Return a cleaned private local IPv4 address, or None if invalid or IPv6."""
+    cleaned = host.strip()
+    if not cleaned:
+        return None
+    try:
+        ipaddress.IPv4Address(cleaned)
+    except ValueError:
+        return None
+    try:
+        return validate_local_host(cleaned)
+    except FsApiError:
+        return None
+
+
+async def _async_get_setup_choice_labels(hass: HomeAssistant) -> tuple[str, str]:
+    """Return localized labels for the manual and Wi-Fi provisioning choices."""
+    language = str(
+        getattr(getattr(hass, "config", None), "language", "en") or "en"
+    ).strip()
+    default_manual = (
+        "IP-Adresse manuell eingeben"
+        if language.lower().startswith("de")
+        else "Enter IP address manually"
+    )
+    default_provision = (
+        "Neuen Lautsprecher per WLAN einrichten"
+        if language.lower().startswith("de")
+        else "Set up a new speaker over Wi-Fi"
+    )
+    try:
+        from homeassistant.helpers.translation import async_get_translations
+
+        translations = await async_get_translations(
+            hass, language, "selector", {DOMAIN}
+        )
+    except Exception:
+        return default_manual, default_provision
+
+    manual_key = f"component.{DOMAIN}.selector.setup_choice.options.manual"
+    provision_key = f"component.{DOMAIN}.selector.setup_choice.options.provision"
+    return (
+        translations.get(manual_key, default_manual),
+        translations.get(provision_key, default_provision),
+    )
 
 
 def _normalize_id(value: str) -> str:
@@ -259,6 +330,7 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
             if not self._discovered_speakers:
                 return await self.async_step_manual()
 
+        manual_label, provision_label = await _async_get_setup_choice_labels(self.hass)
         options = [
             SelectOptionDict(
                 value=item["host"],
@@ -266,14 +338,8 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
             )
             for item in self._discovered_speakers
         ]
-        options.append(
-            SelectOptionDict(value=CHOICE_MANUAL, label="Enter IP address manually")
-        )
-        options.append(
-            SelectOptionDict(
-                value=CHOICE_PROVISION, label="Set up a new speaker over Wi-Fi"
-            )
-        )
+        options.append(SelectOptionDict(value=CHOICE_MANUAL, label=manual_label))
+        options.append(SelectOptionDict(value=CHOICE_PROVISION, label=provision_label))
 
         default_device = (user_input or {}).get(
             CONF_DEVICE, self._discovered_speakers[0]["host"]
@@ -493,10 +559,18 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
         self, discovery_info: ZeroconfServiceInfo
     ) -> ConfigFlowResult:
         """Handle Zeroconf discovery via Google Cast (_googlecast._tcp.local.)."""
-        host = discovery_info.host
-        try:
-            cleaned_host = validate_local_host(host)
-        except FsApiError:
+        candidates = [
+            getattr(discovery_info, "ip_address", None),
+            *(getattr(discovery_info, "ip_addresses", ()) or ()),
+        ]
+        cleaned_host: str | None = None
+        for candidate in candidates:
+            if candidate is None or isinstance(candidate, ipaddress.IPv6Address):
+                continue
+            cleaned_host = _validate_ipv4_host(str(candidate))
+            if cleaned_host is not None:
+                break
+        if cleaned_host is None:
             return self.async_abort(reason="cannot_connect")
 
         props = discovery_info.properties or {}
@@ -516,9 +590,11 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 self.hass, cleaned_host, DEFAULT_PIN
             )
         except FsApiAuthError:
-            # Custom PIN is set on the speaker: avoid duplicate flow for the same IP
-            # and proceed to confirm step so the user can enter their PIN.
+            # Custom PIN is set on the speaker: avoid duplicate entries and
+            # deduplicate concurrent Zeroconf/SSDP discovery flows on this host
+            # before proceeding to the confirmation form so the user can enter their PIN.
             self._async_abort_entries_match({CONF_HOST: cleaned_host})
+            await self.async_set_unique_id(f"host:{cleaned_host}")
         except (FsApiConnectionError, FsApiError):
             return self.async_abort(reason="cannot_connect")
         else:
@@ -535,9 +611,8 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle UPnP/SSDP discovery."""
         host = urlparse(discovery_info.ssdp_location or "").hostname or ""
-        try:
-            cleaned_host = validate_local_host(host)
-        except FsApiError:
+        cleaned_host = _validate_ipv4_host(host)
+        if cleaned_host is None:
             return self.async_abort(reason="cannot_connect")
 
         upnp = discovery_info.upnp or {}
@@ -554,6 +629,7 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         except FsApiAuthError:
             self._async_abort_entries_match({CONF_HOST: cleaned_host})
+            await self.async_set_unique_id(f"host:{cleaned_host}")
         except (FsApiConnectionError, FsApiError):
             return self.async_abort(reason="cannot_connect")
         else:
@@ -615,22 +691,23 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
         self, discovery_info: DhcpServiceInfo
     ) -> ConfigFlowResult:
         """Update the configured speaker's IP address on DHCP lease changes."""
-        try:
-            cleaned_host = validate_local_host(discovery_info.ip)
-        except FsApiError:
+        cleaned_host = _validate_ipv4_host(discovery_info.ip or "")
+        if cleaned_host is None:
             return self.async_abort(reason="cannot_connect")
 
         # Match existing entries directly by normalized MAC/radio_id first (works even
         # when the speaker uses a custom PIN).
         target_mac = _normalize_id(discovery_info.macaddress)
-        for entry in self._async_current_entries():
+        for entry in self._async_current_entries(include_ignore=True):
             if entry.unique_id and _normalize_id(entry.unique_id) == target_mac:
-                await self.async_set_unique_id(entry.unique_id)
+                await self.async_set_unique_id(
+                    entry.unique_id, raise_on_progress=False
+                )
                 self._abort_if_unique_id_configured(updates={CONF_HOST: cleaned_host})
 
         # Fallback: check formatted MAC unique_id and probe radioId if reachable.
         formatted = format_mac(discovery_info.macaddress)
-        await self.async_set_unique_id(formatted)
+        await self.async_set_unique_id(formatted, raise_on_progress=False)
         self._abort_if_unique_id_configured(updates={CONF_HOST: cleaned_host})
 
         try:
@@ -640,9 +717,11 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
         except (FsApiAuthError, FsApiConnectionError, FsApiError):
             return self.async_abort(reason="cannot_connect")
 
-        await self.async_set_unique_id(validated["radio_id"])
+        await self.async_set_unique_id(
+            validated["radio_id"], raise_on_progress=False
+        )
         self._abort_if_unique_id_configured(updates={CONF_HOST: cleaned_host})
-        return self.async_abort(reason="cannot_connect")
+        return self.async_abort(reason="not_configured")
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
@@ -666,7 +745,9 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error reconfiguring Urbanears speaker")
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(validated["radio_id"])
+                await self.async_set_unique_id(
+                    validated["radio_id"], raise_on_progress=False
+                )
                 self._abort_if_unique_id_mismatch(reason="wrong_device")
                 return self.async_update_reload_and_abort(
                     reconfigure_entry,
@@ -720,7 +801,9 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error reauthenticating Urbanears speaker")
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(validated["radio_id"])
+                await self.async_set_unique_id(
+                    validated["radio_id"], raise_on_progress=False
+                )
                 self._abort_if_unique_id_mismatch(reason="wrong_device")
                 return self.async_update_reload_and_abort(
                     reauth_entry,

@@ -1,5 +1,7 @@
 # Urbanears Connected for Home Assistant
 
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Alr67&repository=ha-urbanears-connected&category=integration)
+
 Full local control, multiroom management, Wi-Fi provisioning, and automated health diagnostics for **Urbanears Baggen**, **Stammen**, and **Lotsen** Connected speakers in Home Assistant — with **zero cloud dependencies** and **no discontinued mobile app required**.
 
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.12%2B-41BDF5?logo=home-assistant)](https://www.home-assistant.io/)
@@ -40,7 +42,7 @@ Urbanears discontinued the official mobile app years ago, leaving owners unable 
 
 | Platform | Entity / Feature | Description |
 | --- | --- | --- |
-| `sensor` | **Wi-Fi signal** (`dBm`) | Live estimated Wi-Fi signal strength in `dBm` (alerts below `-70 dBm`). |
+| `sensor` | **Wi-Fi signal** (`dBm`) | Live estimated Wi-Fi signal strength in `dBm` (alerts at `<= -70 dBm`). |
 | `sensor` | **Wi-Fi signal strength** (`%`) | Live Wi-Fi signal percentage (`0`–`100%`) reported by FSAPI. |
 | `sensor` | **Last restart** | Timestamp of the speaker's last boot, derived from local Google Cast uptime on port `8008`. |
 | `sensor` | **Crash reports** | Count of incident report archives currently stored on the speaker. |
@@ -77,15 +79,18 @@ Urbanears discontinued the official mobile app years ago, leaving owners unable 
 
 ## Setup & Configuration
 
-### Automatic Discovery (Zeroconf)
+### Automatic Discovery (Zeroconf, SSDP & DHCP)
 
-Speakers already on your Wi-Fi network are automatically discovered via mDNS (`_googlecast._tcp.local.`) as **Baggen**, **Stammen**, or **Lotsen**. Open **Settings → Devices & Services**, click **Configure** on the discovered speaker, and confirm the PIN (default: `1234`).
+Speakers already on your Wi-Fi network are automatically discovered via mDNS/Zeroconf (`_googlecast._tcp.local.`) and UPnP/SSDP as **Baggen**, **Stammen**, or **Lotsen**. Open **Settings → Devices & Services**, click **Configure** on the discovered speaker, and confirm the PIN (default: `1234`).
 
-### Manual Setup
+Once configured, **DHCP IP tracking** automatically updates the speaker's stored IP address whenever your router assigns a new DHCP lease.
+
+### Active Speaker Picker & Manual Setup
 
 1. Go to **Settings → Devices & Services → Add Integration**.
 2. Search for **Urbanears Connected**.
-3. Enter the speaker's local IP address (for example, `192.0.2.10`) or `.local` hostname and PIN (`1234`).
+3. The setup flow actively scans mDNS on your local network and presents a **1-click picker** of unconfigured speakers (along with options to enter an IP address manually or provision a new speaker over Wi-Fi).
+4. If no unconfigured speakers are found on the subnet, it falls back directly to manual setup — enter the speaker's local IP address (for example, `192.0.2.10`) or `.local` hostname and PIN (`1234`).
 
 ### Provisioning a New or Factory-Reset Speaker
 
@@ -175,17 +180,18 @@ data:
 
 ### Running On-Demand Diagnostics
 
-Trigger an immediate Wi-Fi, uptime, and crash-report health check from a script or dashboard button:
+Trigger an immediate Wi-Fi, uptime, and crash-report health check from a script or dashboard button (with an optional `response_variable` to capture the redacted structured summary):
 
 ```yaml
 action: urbanears_speaker.run_diagnostics
 target:
   entity_id: media_player.baggen_living_room
+response_variable: speaker_health
 ```
 
 ### Night-Mode LED Dimming Automation
 
-Automatically turn off the front-panel LEDs at bedtime and restore them in the morning:
+Automatically turn off the front-panel LEDs at bedtime and restore them in the morning (valid range is `0`–`10` across the speaker's device brightness steps):
 
 ```yaml
 alias: "Urbanears Night Mode LEDs"
@@ -204,7 +210,7 @@ actions:
         - number.baggen_living_room_led_brightness
         - number.stammen_kitchen_led_brightness
     data:
-      value: "{{ 0 if trigger.id == 'night' else 60 }}"
+      value: "{{ 0 if trigger.id == 'night' else 8 }}"
 ```
 
 ---

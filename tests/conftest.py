@@ -1222,6 +1222,7 @@ async def api(
             pin=fake_speaker.pin,
             port=speaker_server.port,
             cast_port=speaker_server.port,
+            allow_loopback=True,
         )
 
 

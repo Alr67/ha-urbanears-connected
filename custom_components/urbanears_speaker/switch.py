@@ -41,12 +41,8 @@ class TransportOptimisationSwitch(UrbanearsEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable multiroom transport optimisation."""
-        if self.is_on is True:
-            return
         await self.coordinator.async_set(NODE_TRANSPORT_OPTIMISATION, 1)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable multiroom transport optimisation."""
-        if self.is_on is False:
-            return
         await self.coordinator.async_set(NODE_TRANSPORT_OPTIMISATION, 0)

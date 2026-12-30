@@ -29,13 +29,13 @@
       "manufacturer": "Urbanears"
     },
     {
-      "modelName": "Baggen"
+      "modelName": "*Baggen*"
     },
     {
-      "modelName": "Stammen"
+      "modelName": "*Stammen*"
     },
     {
-      "modelName": "Lotsen"
+      "modelName": "*Lotsen*"
     }
   ],
   "version": "1.0.0",

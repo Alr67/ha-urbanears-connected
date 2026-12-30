@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
+import time
+from typing import Any
 from urllib.parse import quote, unquote
 
 from homeassistant.components.media_player import BrowseError, BrowseMedia, MediaClass
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import MODE_RADIO, NODE_FRIENDLY_NAME, PRESET_SLOTS
+from .const import MODE_RADIO, NODE_FRIENDLY_NAME, NODE_MODE, PRESET_SLOTS
 from .coordinator import UrbanearsCoordinator
 from .fsapi import FsApiError, NavItem
 
@@ -150,7 +153,11 @@ async def async_browse_speaker_media(
     media_content_id: str | None = None,
 ) -> BrowseMedia:
     """Browse presets and the Internet Radio directory on the speaker."""
-    content_id = (media_content_id or MEDIA_ID_ROOT).strip()
+    raw_id = (media_content_id or "").strip()
+    if not raw_id and media_content_type == TYPE_PRESETS:
+        content_id = MEDIA_ID_PRESETS
+    else:
+        content_id = raw_id or MEDIA_ID_ROOT
 
     if content_id == MEDIA_ID_ROOT:
         speaker_name = (
@@ -183,7 +190,7 @@ async def async_browse_speaker_media(
             ],
         )
 
-    if content_id == MEDIA_ID_PRESETS or media_content_type == TYPE_PRESETS:
+    if content_id == MEDIA_ID_PRESETS:
         children = [
             _preset_to_browse_media(slot, coordinator.presets[slot])
             for slot in sorted(coordinator.presets)
@@ -216,7 +223,9 @@ async def async_browse_speaker_media(
                 raise BrowseError(f"Malformed radio search id '{content_id}'")
             raw_path, encoded_query = payload.split(":", 1)
             path = _decode_path(raw_path)
-            search_term = unquote(encoded_query)
+            search_term = unquote(encoded_query).strip()
+            if not search_term:
+                raise BrowseError("Radio search term cannot be empty")
             title = f"Search: {search_term}"
 
         try:
@@ -240,38 +249,84 @@ async def async_browse_speaker_media(
 async def async_search_speaker_media(
     coordinator: UrbanearsCoordinator,
     query: str,
+    *,
+    media_content_type: Any = None,
+    media_content_id: str | None = None,
+    media_filter_classes: Iterable[Any] | None = None,
 ) -> list[BrowseMedia]:
     """Search stored presets and, when in Internet Radio mode, the radio directory."""
     cleaned = query.strip()
     if not cleaned:
         return []
 
-    needle = cleaned.casefold()
-    results: list[BrowseMedia] = [
-        _preset_to_browse_media(slot, coordinator.presets[slot])
-        for slot in sorted(coordinator.presets)
-        if needle in str(coordinator.presets[slot].get("name") or "").casefold()
-    ]
+    scope_type = (
+        str(media_content_type).strip().casefold() if media_content_type else None
+    )
+    scope_id = (media_content_id or "").strip() or None
+    scope_id_lower = scope_id.casefold() if scope_id is not None else None
 
-    if _is_in_radio_mode(coordinator):
-        try:
-            search_path, radio_items = await coordinator.api.search_radio_stations(
-                cleaned
-            )
-        except FsApiError as err:
-            raise BrowseError(f"Internet Radio search failed: {err}") from err
-        results.extend(
-            _nav_items_to_children(radio_items, search_path, search_term=cleaned)
+    presets_only = (
+        scope_id_lower == MEDIA_ID_PRESETS
+        or (scope_id_lower is not None and scope_id_lower.startswith(PREFIX_PRESET))
+        or scope_type in (TYPE_PRESETS, TYPE_PRESET, "favorite")
+    )
+    radio_only = (
+        scope_id_lower == MEDIA_ID_RADIO
+        or (
+            scope_id_lower is not None
+            and scope_id_lower.startswith((PREFIX_RADIO, PREFIX_RADIO_SEARCH))
         )
-    elif not results:
-        _ensure_radio_mode_for_browse(coordinator)
+        or scope_type
+        in (TYPE_RADIO, TYPE_STATION, TYPE_RADIO_PLAY, TYPE_RADIO_SEARCH_PLAY)
+    )
+
+    search_presets = not radio_only
+    search_radio = not presets_only
+
+    needle = cleaned.casefold()
+    results: list[BrowseMedia] = []
+
+    if search_presets:
+        results.extend(
+            _preset_to_browse_media(slot, coordinator.presets[slot])
+            for slot in sorted(coordinator.presets)
+            if needle in str(coordinator.presets[slot].get("name") or "").casefold()
+        )
+
+    if search_radio:
+        if _is_in_radio_mode(coordinator):
+            try:
+                search_path, radio_items = await coordinator.api.search_radio_stations(
+                    cleaned
+                )
+            except FsApiError as err:
+                raise BrowseError(f"Internet Radio search failed: {err}") from err
+            results.extend(
+                _nav_items_to_children(radio_items, search_path, search_term=cleaned)
+            )
+        elif radio_only:
+            _ensure_radio_mode_for_browse(coordinator)
+
+    if media_filter_classes:
+        allowed_classes = {str(cls).casefold() for cls in media_filter_classes}
+        results = [
+            item
+            for item in results
+            if str(item.media_class).casefold() in allowed_classes
+        ]
 
     return results
 
 
+def _strip_prefix_ci(value: str, prefix: str) -> str:
+    if value.casefold().startswith(prefix.casefold()):
+        return value[len(prefix) :]
+    return value
+
+
 def _parse_preset_slot(media_id: str) -> int:
     """Parse a 1-based preset slot ('1'..'7' or 'preset:1'..'preset:7') to 0-based."""
-    raw = media_id.removeprefix(PREFIX_PRESET).strip()
+    raw = _strip_prefix_ci(media_id, PREFIX_PRESET).strip()
     try:
         slot = int(raw)
     except ValueError as err:
@@ -293,11 +348,57 @@ def _parse_path_and_key(raw_path: str, raw_key: str) -> tuple[list[int], int]:
 
 
 async def _ensure_radio_ready(coordinator: UrbanearsCoordinator) -> None:
-    """Wake the speaker and activate Internet Radio mode, waiting briefly if switched."""
-    already_ready = _is_in_radio_mode(coordinator)
+    """Wake the speaker and activate Internet Radio mode, polling until active."""
+    radio_mode = coordinator.find_mode_by_id(MODE_RADIO)
     await coordinator.async_activate_mode(MODE_RADIO)
-    if not already_ready:
-        await asyncio.sleep(0.5)
+    if radio_mode is None:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        current = await coordinator.api.get_optional(NODE_MODE)
+        if current == radio_mode.key:
+            return
+        await asyncio.sleep(0.25)
+
+
+async def _async_play_radio_item_id(
+    coordinator: UrbanearsCoordinator, media_id: str, target: str
+) -> None:
+    payload = _strip_prefix_ci(target, PREFIX_RADIO_PLAY)
+    if ":" not in payload:
+        raise HomeAssistantError(f"Malformed radio item '{media_id}'")
+    raw_path, raw_key = payload.rsplit(":", 1)
+    path, item_key = _parse_path_and_key(raw_path, raw_key)
+
+    async def _play_browsed() -> None:
+        await _ensure_radio_ready(coordinator)
+        await coordinator.api.play_radio_item(path, item_key)
+
+    await coordinator.async_run(_play_browsed)
+
+
+async def _async_play_radio_search_item_id(
+    coordinator: UrbanearsCoordinator, media_id: str, target: str
+) -> None:
+    payload = _strip_prefix_ci(target, PREFIX_RADIO_SEARCH_PLAY)
+    if ":" not in payload:
+        raise HomeAssistantError(f"Malformed radio search item '{media_id}'")
+    raw_path, rest = payload.split(":", 1)
+    if ":" not in rest:
+        raise HomeAssistantError(f"Malformed radio search item '{media_id}'")
+    encoded_query, raw_key = rest.rsplit(":", 1)
+    path, item_key = _parse_path_and_key(raw_path, raw_key)
+    search_term = unquote(encoded_query).strip()
+    if not search_term:
+        raise HomeAssistantError("Radio search term cannot be empty")
+
+    async def _play_searched() -> None:
+        await _ensure_radio_ready(coordinator)
+        await coordinator.api.play_radio_item(
+            path, item_key, search_term=search_term
+        )
+
+    await coordinator.async_run(_play_searched)
 
 
 async def async_play_speaker_media(
@@ -308,45 +409,26 @@ async def async_play_speaker_media(
     """Play a preset, browsed radio station, or Internet Radio station by name."""
     kind = media_type.strip().casefold()
     target = media_id.strip()
+    target_lower = target.casefold()
 
-    if target.startswith(PREFIX_PRESET) or kind == TYPE_PRESET:
+    if kind in (TYPE_PRESET, "favorite"):
         slot_zero_based = _parse_preset_slot(target)
         await coordinator.async_play_preset(slot_zero_based)
         return
 
-    if target.startswith(PREFIX_RADIO_PLAY) or kind == TYPE_RADIO_PLAY:
-        payload = target.removeprefix(PREFIX_RADIO_PLAY)
-        if ":" not in payload:
-            raise HomeAssistantError(f"Malformed radio item '{media_id}'")
-        raw_path, raw_key = payload.rsplit(":", 1)
-        path, item_key = _parse_path_and_key(raw_path, raw_key)
-
-        async def _play_browsed() -> None:
-            await _ensure_radio_ready(coordinator)
-            await coordinator.api.play_radio_item(path, item_key)
-
-        await coordinator.async_run(_play_browsed)
+    if kind == TYPE_RADIO_PLAY:
+        await _async_play_radio_item_id(coordinator, media_id, target)
         return
 
-    if target.startswith(PREFIX_RADIO_SEARCH_PLAY) or kind == TYPE_RADIO_SEARCH_PLAY:
-        payload = target.removeprefix(PREFIX_RADIO_SEARCH_PLAY)
-        parts = payload.split(":", 2)
-        if len(parts) != 3:
-            raise HomeAssistantError(f"Malformed radio search item '{media_id}'")
-        raw_path, encoded_query, raw_key = parts
-        path, item_key = _parse_path_and_key(raw_path, raw_key)
-        search_term = unquote(encoded_query)
-
-        async def _play_searched() -> None:
-            await _ensure_radio_ready(coordinator)
-            await coordinator.api.play_radio_item(
-                path, item_key, search_term=search_term
-            )
-
-        await coordinator.async_run(_play_searched)
+    if kind == TYPE_RADIO_SEARCH_PLAY:
+        await _async_play_radio_search_item_id(coordinator, media_id, target)
         return
 
-    if kind in (TYPE_STATION, TYPE_RADIO, "channel"):
+    if kind in (TYPE_STATION, TYPE_RADIO, "channel", "music"):
+        if kind == TYPE_RADIO and (
+            target_lower == MEDIA_ID_RADIO or target_lower.startswith(PREFIX_RADIO)
+        ):
+            raise HomeAssistantError(f"Cannot play radio folder '{media_id}'")
         if not target:
             raise HomeAssistantError("Station name cannot be empty")
 
@@ -363,6 +445,19 @@ async def async_play_speaker_media(
             )
 
         await coordinator.async_run(_play_station_by_name)
+        return
+
+    if target_lower.startswith(PREFIX_PRESET):
+        slot_zero_based = _parse_preset_slot(target)
+        await coordinator.async_play_preset(slot_zero_based)
+        return
+
+    if target_lower.startswith(PREFIX_RADIO_PLAY):
+        await _async_play_radio_item_id(coordinator, media_id, target)
+        return
+
+    if target_lower.startswith(PREFIX_RADIO_SEARCH_PLAY):
+        await _async_play_radio_search_item_id(coordinator, media_id, target)
         return
 
     raise HomeAssistantError(

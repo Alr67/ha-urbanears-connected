@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import IntFlag
+import logging
 from typing import Any
 
 from homeassistant.components.media_player import (
@@ -43,6 +44,7 @@ from .const import (
     DOMAIN,
     GROUP_LEADER,
     GROUP_SOLO,
+    NODE_GROUP_ID,
     NODE_MUTE,
     NODE_PLAY_ALBUM,
     NODE_PLAY_ARTIST,
@@ -64,6 +66,8 @@ from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
 PARALLEL_UPDATES = 1
+
+_LOGGER = logging.getLogger(__name__)
 
 # Frontier Silicon netRemote.play.control action codes
 CONTROL_STOP = 0
@@ -91,8 +95,6 @@ _BASE_FEATURES: MediaPlayerEntityFeature = (
     | MediaPlayerEntityFeature.VOLUME_SET
     | MediaPlayerEntityFeature.VOLUME_STEP
     | MediaPlayerEntityFeature.VOLUME_MUTE
-    | MediaPlayerEntityFeature.SELECT_SOURCE
-    | MediaPlayerEntityFeature.SELECT_SOUND_MODE
     | MediaPlayerEntityFeature.GROUPING
     | MediaPlayerEntityFeature.BROWSE_MEDIA
     | MediaPlayerEntityFeature.PLAY_MEDIA
@@ -141,6 +143,7 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         super().__init__(coordinator, key=None)
         self._media_position: int | None = None
         self._media_position_updated_at: datetime | None = None
+        self._last_play_state: MediaPlayerState | None = None
         self._sync_media_position()
 
     async def async_added_to_hass(self) -> None:
@@ -166,29 +169,51 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         super()._handle_coordinator_update()
 
     def _sync_media_position(self) -> None:
-        pos_ms = self.coordinator.int_value(NODE_PLAY_POSITION)
         current_state = self.state
+        duration = self.media_duration
+        pos_ms = self.coordinator.int_value(NODE_PLAY_POSITION)
+
         if (
-            pos_ms is not None
-            and pos_ms >= 0
-            and current_state
-            in (
+            duration is None
+            or pos_ms is None
+            or pos_ms < 0
+            or current_state
+            not in (
                 MediaPlayerState.PLAYING,
                 MediaPlayerState.PAUSED,
                 MediaPlayerState.BUFFERING,
             )
         ):
-            pos_sec = pos_ms // 1000
-            if (
-                pos_sec != self._media_position
-                or current_state == MediaPlayerState.PLAYING
-                or self._media_position_updated_at is None
-            ):
-                self._media_position = pos_sec
-                self._media_position_updated_at = dt_util.utcnow()
-        else:
             self._media_position = None
             self._media_position_updated_at = None
+            self._last_play_state = current_state
+            return
+
+        now = dt_util.utcnow()
+        pos_sec = pos_ms // 1000
+        state_changed = current_state != self._last_play_state
+
+        if (
+            self._media_position is None
+            or self._media_position_updated_at is None
+            or state_changed
+        ):
+            self._media_position = pos_sec
+            self._media_position_updated_at = now
+            self._last_play_state = current_state
+            return
+
+        if current_state == MediaPlayerState.PLAYING:
+            elapsed = max(0.0, (now - self._media_position_updated_at).total_seconds())
+            expected = self._media_position + elapsed
+            if abs(pos_sec - expected) > 3:
+                self._media_position = pos_sec
+                self._media_position_updated_at = now
+        elif abs(pos_sec - self._media_position) > 3:
+            self._media_position = pos_sec
+            self._media_position_updated_at = now
+
+        self._last_play_state = current_state
 
     @property
     def _max_volume_step(self) -> int:
@@ -205,11 +230,17 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
     def supported_features(self) -> MediaPlayerEntityFeature:
         """Return supported features combining static capabilities and play.caps."""
         features = _BASE_FEATURES
+        if self.source_list:
+            features |= MediaPlayerEntityFeature.SELECT_SOURCE
+        if self.coordinator.info.eq_presets:
+            features |= MediaPlayerEntityFeature.SELECT_SOUND_MODE
         caps = self._play_caps
         if PlayCaps.PAUSE in caps:
             features |= MediaPlayerEntityFeature.PAUSE | MediaPlayerEntityFeature.PLAY
         if PlayCaps.STOP in caps:
             features |= MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.PLAY
+        if self.state == MediaPlayerState.PAUSED:
+            features |= MediaPlayerEntityFeature.PLAY
         if PlayCaps.SKIP_NEXT in caps:
             features |= MediaPlayerEntityFeature.NEXT_TRACK
         if PlayCaps.SKIP_PREVIOUS in caps:
@@ -378,20 +409,23 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
             return False
         my_gid = self.coordinator.group_id
         other_gid = other.group_id
-        if my_gid and other_gid:
+        if my_gid or other_gid:
             return my_gid == other_gid
         return True
 
     @property
     def group_members(self) -> list[str] | None:
         """Return grouped speaker entity IDs with the group leader listed first."""
-        if self.coordinator.group_role == GROUP_SOLO:
+        if (
+            not self.coordinator.last_update_success
+            or self.coordinator.group_role == GROUP_SOLO
+        ):
             return None
 
         leaders: list[str] = []
         members: list[str] = []
         for coord in self._loaded_coordinators():
-            if not self._same_group(coord):
+            if not coord.last_update_success or not self._same_group(coord):
                 continue
             ent_id = self._entity_id_for_coordinator(coord)
             if not ent_id:
@@ -423,22 +457,32 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         step = round(clamped * self._max_volume_step)
         await self.coordinator.async_set(NODE_VOLUME, step)
 
+    async def _get_current_volume_step(self) -> int:
+        current = self.coordinator.int_value(NODE_VOLUME)
+        if current is None:
+            live = await self.coordinator.async_run(
+                lambda: self.coordinator.api.get_optional(NODE_VOLUME),
+                refresh=False,
+            )
+            if not isinstance(live, int):
+                raise HomeAssistantError("Unable to read current speaker volume")
+            current = live
+        return current
+
     async def async_volume_up(self) -> None:
         """Increase volume by one hardware step."""
-        current = self.coordinator.int_value(NODE_VOLUME) or 0
+        current = await self._get_current_volume_step()
         await self.coordinator.async_set(
             NODE_VOLUME, min(current + 1, self._max_volume_step)
         )
 
     async def async_volume_down(self) -> None:
         """Decrease volume by one hardware step."""
-        current = self.coordinator.int_value(NODE_VOLUME) or 0
+        current = await self._get_current_volume_step()
         await self.coordinator.async_set(NODE_VOLUME, max(current - 1, 0))
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Mute or unmute the speaker."""
-        if self.is_volume_muted is mute:
-            return
         await self.coordinator.async_set(NODE_MUTE, 1 if mute else 0)
 
     async def async_select_source(self, source: str) -> None:
@@ -493,6 +537,16 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
             value = 0
         await self.coordinator.async_set(NODE_PLAY_REPEAT, value)
 
+    @staticmethod
+    async def _async_read_group_id(coord: UrbanearsCoordinator) -> str | None:
+        raw = await coord.async_run(
+            lambda: coord.api.get_optional(NODE_GROUP_ID),
+            refresh=False,
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
     async def async_join_players(self, group_members: list[str]) -> None:
         """Make this speaker the multiroom leader and join the requested speakers."""
         by_entity_id: dict[str, UrbanearsCoordinator] = {}
@@ -513,24 +567,58 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
             if target not in targets:
                 targets.append(target)
 
+        if not targets:
+            return
+
         # If this speaker is not already the group leader, clear any existing group
         # first so this speaker reliably becomes the leader (first to join leads).
         my_role = await self.coordinator.async_run(
             self.coordinator.async_read_group_role, refresh=False
         )
-        if my_role != GROUP_LEADER:
+        my_group_id: str | None = None
+        if my_role == GROUP_LEADER:
+            my_group_id = await self._async_read_group_id(self.coordinator)
+        else:
             for other in self._loaded_coordinators():
                 if other is self.coordinator:
                     continue
-                other_role = await other.async_run(
-                    other.async_read_group_role, refresh=False
-                )
-                if other_role != GROUP_SOLO:
-                    await other.async_run(lambda o=other: o.async_set_multi(False))
+                try:
+                    other_role = await other.async_run(
+                        other.async_read_group_role, refresh=False
+                    )
+                    if other_role is not None and other_role != GROUP_SOLO:
+                        await other.async_run(lambda o=other: o.async_set_multi(False))
+                except HomeAssistantError as err:
+                    if other in targets:
+                        raise
+                    _LOGGER.warning(
+                        "Ignoring unreachable peer %s while forming multiroom group: %s",
+                        other.info.friendly_name,
+                        err,
+                    )
 
         await self.coordinator.async_run(self.coordinator.async_lead_group)
         for member in targets:
+            if my_role == GROUP_LEADER:
+                target_role = await member.async_run(
+                    member.async_read_group_role, refresh=False
+                )
+                target_gid = await self._async_read_group_id(member)
+                in_other_group = (
+                    target_role is not None
+                    and target_role != GROUP_SOLO
+                    and (
+                        target_role == GROUP_LEADER
+                        or (bool(my_group_id or target_gid) and target_gid != my_group_id)
+                    )
+                )
+                if in_other_group:
+                    await member.async_run(
+                        lambda m=member: m.async_set_multi(False), refresh=False
+                    )
             await member.async_run(lambda m=member: m.async_set_multi(True))
+
+        await self.coordinator.async_request_refresh()
         async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
 
     async def async_unjoin_player(self) -> None:
@@ -539,13 +627,30 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
             self.coordinator.async_read_group_role, refresh=False
         )
         if role == GROUP_LEADER:
-            peers = [
-                coord
-                for coord in self._loaded_coordinators()
-                if coord is not self.coordinator and self._same_group(coord)
-            ]
-            for peer in peers:
-                await peer.async_run(lambda p=peer: p.async_set_multi(False))
+            my_gid = await self._async_read_group_id(self.coordinator)
+            if my_gid is None:
+                my_gid = self.coordinator.group_id
+            for peer in self._loaded_coordinators():
+                if peer is self.coordinator or not peer.last_update_success:
+                    continue
+                try:
+                    peer_role = await peer.async_run(
+                        peer.async_read_group_role, refresh=False
+                    )
+                    if peer_role is None or peer_role == GROUP_SOLO:
+                        continue
+                    peer_gid = await self._async_read_group_id(peer)
+                    if peer_gid is None:
+                        peer_gid = peer.group_id
+                    if (my_gid or peer_gid) and my_gid != peer_gid:
+                        continue
+                    await peer.async_run(lambda p=peer: p.async_set_multi(False))
+                except HomeAssistantError as err:
+                    _LOGGER.warning(
+                        "Ignoring unreachable peer %s while dissolving multiroom group: %s",
+                        peer.info.friendly_name,
+                        err,
+                    )
 
         await self.coordinator.async_run(lambda: self.coordinator.async_set_multi(False))
         async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
@@ -569,7 +674,13 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
             raise HomeAssistantError(
                 "Media search requires Home Assistant 2025.6 or newer"
             )
-        results = await async_search_speaker_media(self.coordinator, query.search_query)
+        results = await async_search_speaker_media(
+            self.coordinator,
+            query.search_query,
+            media_content_type=getattr(query, "media_content_type", None),
+            media_content_id=getattr(query, "media_content_id", None),
+            media_filter_classes=getattr(query, "media_filter_classes", None),
+        )
         return SearchMedia(result=results)
 
     async def async_play_media(

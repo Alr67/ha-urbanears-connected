@@ -13,6 +13,8 @@ from .entity import UrbanearsEntity
 
 PARALLEL_UPDATES = 1
 
+KNOWN_EQ_BAND_KEYS: frozenset[str] = frozenset({"bass", "treble"})
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -22,7 +24,9 @@ async def async_setup_entry(
     """Set up equalizer band and optional LED brightness number entities."""
     coordinator = entry.runtime_data
     entities: list[NumberEntity] = [
-        EqBandNumber(coordinator, band) for band in coordinator.info.eq_bands
+        EqBandNumber(coordinator, band)
+        for band in coordinator.info.eq_bands
+        if band.minimum < band.maximum
     ]
     if coordinator.info.led_supported:
         entities.append(LedBrightnessNumber(coordinator))
@@ -37,8 +41,13 @@ class EqBandNumber(UrbanearsEntity, NumberEntity):
     _attr_native_step = 1.0
 
     def __init__(self, coordinator: UrbanearsCoordinator, band: EqBandInfo) -> None:
-        key = band.label.strip().lower().replace(" ", "_")
-        super().__init__(coordinator, key=key)
+        normalized = band.label.strip().lower().replace(" ", "_")
+        if normalized in KNOWN_EQ_BAND_KEYS:
+            super().__init__(coordinator, key=normalized)
+        else:
+            super().__init__(coordinator, key=f"eq_band_{band.index}")
+            self._attr_name = band.label
+            self._attr_translation_key = None
         self._band = band
         self._attr_native_min_value = float(band.minimum)
         self._attr_native_max_value = float(band.maximum)

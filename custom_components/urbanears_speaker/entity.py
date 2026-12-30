@@ -15,7 +15,7 @@ from .const import DOMAIN, NODE_FRIENDLY_NAME
 from .coordinator import UrbanearsCoordinator
 
 _MAC_RE = re.compile(
-    r"^(?:[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{12})$"
+    r"^(?:[0-9a-fA-F]{2}(?:([:-])[0-9a-fA-F]{2})(?:\1[0-9a-fA-F]{2}){4}|[0-9a-fA-F]{12})$"
 )
 
 
@@ -35,16 +35,21 @@ class UrbanearsEntity(CoordinatorEntity[UrbanearsCoordinator]):
         if key is not None:
             self._attr_translation_key = key
 
-        connections = set()
+        self._device_connections: set[tuple[str, str]] = set()
         if _MAC_RE.match(radio_id):
-            connections.add((CONNECTION_NETWORK_MAC, format_mac(radio_id)))
+            self._device_connections.add(
+                (CONNECTION_NETWORK_MAC, format_mac(radio_id))
+            )
 
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, radio_id)},
-            connections=connections,
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return live device metadata for the speaker."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.info.radio_id)},
+            connections=self._device_connections,
             manufacturer="Urbanears",
-            model=coordinator.info.model,
-            name=coordinator.text_value(NODE_FRIENDLY_NAME)
-            or coordinator.info.friendly_name,
-            sw_version=coordinator.info.firmware,
+            model=self.coordinator.info.model,
+            name=self.coordinator.text_value(NODE_FRIENDLY_NAME)
+            or self.coordinator.info.friendly_name,
+            sw_version=self.coordinator.info.firmware,
         )
