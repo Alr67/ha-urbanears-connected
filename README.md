@@ -1,6 +1,6 @@
 # Urbanears Connected for Home Assistant
 
-Full local control, multiroom management, Wi-Fi provisioning, and automated health diagnostics for **Urbanears Baggen** and **Urbanears Stammen** Connected speakers in Home Assistant — with **zero cloud dependencies** and **no discontinued mobile app required**.
+Full local control, multiroom management, Wi-Fi provisioning, and automated health diagnostics for **Urbanears Baggen**, **Stammen**, and **Lotsen** Connected speakers in Home Assistant — with **zero cloud dependencies** and **no discontinued mobile app required**.
 
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.12%2B-41BDF5?logo=home-assistant)](https://www.home-assistant.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -13,6 +13,7 @@ Full local control, multiroom management, Wi-Fi provisioning, and automated heal
 | --- | --- | --- | --- |
 | **Urbanears Baggen Connected** | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
 | **Urbanears Stammen Connected** | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
+| **Urbanears Lotsen Connected** *(untested, same platform)* | 1.3.26 (and compatible Frontier Silicon FSAPI builds) | Local HTTP FSAPI (port `80`) + Google Cast telemetry (port `8008`) | No (100% local) |
 
 Urbanears discontinued the official mobile app years ago, leaving owners unable to adjust speaker settings, pair Bluetooth reliably, configure Wi-Fi after a reset, or diagnose mystery reboots. This integration replaces **every feature of the original app** and adds proactive Wi-Fi and crash-report health monitoring natively inside Home Assistant.
 
@@ -78,7 +79,7 @@ Urbanears discontinued the official mobile app years ago, leaving owners unable 
 
 ### Automatic Discovery (Zeroconf)
 
-Speakers already on your Wi-Fi network are automatically discovered via mDNS (`_googlecast._tcp.local.`) as **Baggen** or **Stammen**. Open **Settings → Devices & Services**, click **Configure** on the discovered speaker, and confirm the PIN (default: `1234`).
+Speakers already on your Wi-Fi network are automatically discovered via mDNS (`_googlecast._tcp.local.`) as **Baggen**, **Stammen**, or **Lotsen**. Open **Settings → Devices & Services**, click **Configure** on the discovered speaker, and confirm the PIN (default: `1234`).
 
 ### Manual Setup
 

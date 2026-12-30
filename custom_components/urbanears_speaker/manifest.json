@@ -32,6 +32,10 @@
     {
       "type": "_googlecast._tcp.local.",
       "name": "stammen*"
+    },
+    {
+      "type": "_googlecast._tcp.local.",
+      "name": "lotsen*"
     }
   ]
 }
