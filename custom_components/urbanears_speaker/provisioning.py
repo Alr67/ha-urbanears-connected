@@ -129,6 +129,25 @@ def encrypt_passphrase(public_key_hex_or_b64: str, passphrase: str) -> str:
     return base64.b64encode(ciphertext).decode("ascii")
 
 
+def _decode_scan_ssid(raw: Any) -> str:
+    """Decode an SSID from scanList (handles both plain c8_array and hex-encoded array)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if (
+        len(text) >= 4
+        and len(text) % 2 == 0
+        and all(ch in "0123456789abcdefABCDEF" for ch in text)
+    ):
+        try:
+            decoded = bytes.fromhex(text).decode("utf-8")
+            if decoded and all(ch.isprintable() for ch in decoded):
+                return decoded.strip()
+        except ValueError:
+            pass
+    return text
+
+
 def _format_security(fields: dict[str, Any]) -> str:
     """Extract a readable Wi-Fi security description from scanList fields."""
     raw = (
@@ -211,7 +230,7 @@ class SpeakerProvisioner:
 
         best_by_ssid: dict[str, dict[str, Any]] = {}
         for key, fields in raw_items:
-            ssid = str(fields.get("ssid") or fields.get("SSID") or "").strip()
+            ssid = _decode_scan_ssid(fields.get("ssid") or fields.get("SSID"))
             if not ssid:
                 continue
             raw_rssi = fields.get("rssi")

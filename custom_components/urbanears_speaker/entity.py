@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import re
 
-from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
+from homeassistant.helpers.device_registry import (
+    CONNECTION_NETWORK_MAC,
+    DeviceInfo,
+    format_mac,
+)
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, NODE_FRIENDLY_NAME
 from .coordinator import UrbanearsCoordinator
 
-_MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}$")
+_MAC_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{12})$"
+)
 
 
 class UrbanearsEntity(CoordinatorEntity[UrbanearsCoordinator]):
@@ -31,7 +37,7 @@ class UrbanearsEntity(CoordinatorEntity[UrbanearsCoordinator]):
 
         connections = set()
         if _MAC_RE.match(radio_id):
-            connections.add((CONNECTION_NETWORK_MAC, radio_id.lower()))
+            connections.add((CONNECTION_NETWORK_MAC, format_mac(radio_id)))
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, radio_id)},

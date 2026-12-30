@@ -335,7 +335,9 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
 
         if now - self._last_preset_refresh >= PRESET_REFRESH_SECONDS:
             self._last_preset_refresh = now
-            await self._async_refresh_presets_and_peers()
+            await self._async_refresh_presets_and_peers(
+                is_on=(data.get(NODE_POWER) == 1)
+            )
 
         if now - self._last_health_refresh >= HEALTH_REFRESH_SECONDS:
             self._last_health_refresh = now
@@ -362,12 +364,15 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         else:
             self.async_update_listeners()
 
-    async def _async_refresh_presets_and_peers(self) -> None:
+    async def _async_refresh_presets_and_peers(
+        self, *, is_on: bool = True
+    ) -> None:
         """Refresh stored presets and visible multiroom peer speakers."""
-        try:
-            self.presets = await self.api.get_presets()
-        except FsApiError:
-            _LOGGER.debug("Skipping preset refresh for %s", self.info.friendly_name)
+        if is_on or not self.presets:
+            try:
+                self.presets = await self.api.get_presets()
+            except FsApiError:
+                _LOGGER.debug("Skipping preset refresh for %s", self.info.friendly_name)
 
         try:
             raw_peers = await self.api.get_list(NODE_GROUP_DEVICES, max_items=20)

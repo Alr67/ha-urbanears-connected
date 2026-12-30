@@ -353,10 +353,7 @@ class UrbanearsApi:
         """Return stored presets keyed by 0-based slot index (0..6)."""
         async with self._nav_lock:
             await self.set(NODE_NAV_STATE, 1)
-            try:
-                raw_items = await self.get_list(NODE_NAV_PRESETS, max_items=20)
-            except FsApiError:
-                return {}
+            raw_items = await self.get_list(NODE_NAV_PRESETS, max_items=20)
         presets: dict[int, dict[str, Any]] = {}
         for key, fields in raw_items:
             name = str(fields.get("name") or "").strip()

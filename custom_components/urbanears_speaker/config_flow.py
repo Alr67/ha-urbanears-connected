@@ -239,7 +239,9 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error connecting to Urbanears speaker")
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(validated["radio_id"])
+                await self.async_set_unique_id(
+                    validated["radio_id"], raise_on_progress=False
+                )
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
                     title=validated["title"],
@@ -323,7 +325,9 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error connecting to Urbanears speaker")
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(validated["radio_id"])
+                await self.async_set_unique_id(
+                    validated["radio_id"], raise_on_progress=False
+                )
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
                     title=validated["title"],
@@ -583,7 +587,9 @@ class UrbanearsConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error confirming Urbanears speaker")
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(validated["radio_id"])
+                await self.async_set_unique_id(
+                    validated["radio_id"], raise_on_progress=False
+                )
                 self._abort_if_unique_id_configured(
                     updates={CONF_HOST: validated["host"]}
                 )
