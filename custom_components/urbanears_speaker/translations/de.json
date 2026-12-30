@@ -1,0 +1,228 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Mit Urbanears-Lautsprecher verbinden",
+        "description": "Gib die lokale IP-Adresse oder den Hostnamen und die PIN deines Urbanears-Connected-Lautsprechers ein oder aktiviere die WLAN-Einrichtung für einen neuen oder zurückgesetzten Lautsprecher.",
+        "data": {
+          "host": "Host",
+          "pin": "PIN",
+          "provision": "Neuen Lautsprecher per WLAN einrichten"
+        },
+        "data_description": {
+          "host": "Lokale IP-Adresse (z. B. 192.0.2.10) oder Hostname des Lautsprechers.",
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234).",
+          "provision": "Öffnet den WLAN-Assistenten für einen Lautsprecher im Einrichtungsmodus."
+        }
+      },
+      "zeroconf_confirm": {
+        "title": "Urbanears-Lautsprecher bestätigen",
+        "description": "Möchtest du **{name}** (`{host}`) zu Home Assistant hinzufügen?",
+        "data": {
+          "pin": "PIN"
+        },
+        "data_description": {
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234)."
+        }
+      },
+      "reconfigure": {
+        "title": "Urbanears-Lautsprecher neu konfigurieren",
+        "description": "Aktualisiere die lokale IP-Adresse, den Hostnamen oder die PIN deines Urbanears-Connected-Lautsprechers.",
+        "data": {
+          "host": "Host",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "host": "Lokale IP-Adresse oder Hostname des Lautsprechers.",
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234)."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Urbanears-Lautsprecher erneut authentifizieren",
+        "description": "Die PIN für **{name}** (`{host}`) wurde abgelehnt. Gib die aktuelle FSAPI-PIN ein.",
+        "data": {
+          "pin": "PIN"
+        },
+        "data_description": {
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234)."
+        }
+      },
+      "provision": {
+        "title": "Mit Einrichtungs-WLAN verbinden",
+        "description": "Verbinde dein Gerät mit dem Einrichtungs-WLAN des Lautsprechers und gib anschließend die Setup-IP-Adresse und PIN ein, um nach verfügbaren WLAN-Netzwerken zu suchen.",
+        "data": {
+          "host": "Setup-Host",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "host": "IP-Adresse des Lautsprechers im WLAN-Einrichtungsmodus.",
+          "pin": "Lokale FSAPI-PIN des Lautsprechers (Standard: 1234)."
+        }
+      },
+      "provision_wifi": {
+        "title": "Lautsprecher-WLAN konfigurieren",
+        "description": "Wähle das WLAN-Netzwerk aus, mit dem sich der Lautsprecher verbinden soll, und vergib optional einen Anzeigenamen.",
+        "data": {
+          "ssid": "WLAN-Netzwerk (SSID)",
+          "passphrase": "WLAN-Passwort",
+          "name": "Lautsprechername"
+        },
+        "data_description": {
+          "ssid": "Wähle das 2,4-GHz- oder 5-GHz-WLAN für den Lautsprecher aus.",
+          "passphrase": "Passwort für das gewählte WLAN-Netzwerk (für offene Netzwerke leer lassen).",
+          "name": "Optionaler Anzeigename für Home Assistant, Spotify und Cast."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung zum Lautsprecher fehlgeschlagen. Prüfe, ob er eingeschaltet und im lokalen Netzwerk erreichbar ist.",
+      "invalid_auth": "Ungültige PIN. Prüfe die FSAPI-PIN des Lautsprechers (Standard: 1234).",
+      "invalid_host": "Ungültiger Host. Gib eine private lokale IPv4-Adresse oder einen lokalen Hostnamen ein.",
+      "no_networks": "Der Lautsprecher hat keine WLAN-Netzwerke gefunden. Stelle ihn näher an den Router und versuche es erneut.",
+      "provision_failed": "WLAN-Einstellungen konnten nicht auf dem Lautsprecher gespeichert werden. Prüfe das Passwort und versuche es erneut.",
+      "unknown": "Ein unerwarteter Fehler ist aufgetreten."
+    },
+    "abort": {
+      "already_configured": "Dieser Lautsprecher ist bereits konfiguriert.",
+      "reconfigure_successful": "Lautsprecher-Konfiguration erfolgreich aktualisiert.",
+      "reauth_successful": "Lautsprecher-PIN erfolgreich aktualisiert.",
+      "wrong_device": "Der Lautsprecher unter dieser Adresse entspricht nicht dem ursprünglichen Gerät.",
+      "provisioned": "Die WLAN-Daten wurden an den Lautsprecher gesendet. Verbinde dich wieder mit deinem Heimnetzwerk – Home Assistant erkennt den Lautsprecher automatisch, sobald er verbunden ist.",
+      "cannot_connect": "Verbindung zum Lautsprecher fehlgeschlagen."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Urbanears-Connected-Optionen",
+        "description": "Konfiguriere die regelmäßige Zustandsdiagnose und Reparaturhinweise für diesen Lautsprecher.",
+        "data": {
+          "scan_crash_reports": "Absturzberichte des Lautsprechers auswerten",
+          "repair_alerts": "Reparaturhinweise bei WLAN-Instabilität erstellen"
+        },
+        "data_description": {
+          "scan_crash_reports": "Wertet Absturzarchive regelmäßig ausschließlich im Arbeitsspeicher aus (keine Speicherung auf Datenträgern, private Daten geschwärzt), um Netzwerk-Neustarts, Verbindungsabbrüche oder Watchdog-Neustarts zu erkennen.",
+          "repair_alerts": "Erstellt automatisch einen Home-Assistant-Reparaturhinweis bei schwachem WLAN-Signal oder wiederholten Neustarts nach Netzwerkverlust."
+        }
+      }
+    }
+  },
+  "entity": {
+    "button": {
+      "bluetooth_pairing": {
+        "name": "Bluetooth-Kopplung"
+      },
+      "run_diagnostics": {
+        "name": "Diagnose ausführen"
+      }
+    },
+    "number": {
+      "bass": {
+        "name": "Bass"
+      },
+      "treble": {
+        "name": "Höhen"
+      },
+      "led_brightness": {
+        "name": "LED-Helligkeit"
+      }
+    },
+    "select": {
+      "equalizer": {
+        "name": "Equalizer"
+      },
+      "preset": {
+        "name": "Preset"
+      }
+    },
+    "sensor": {
+      "wifi_signal": {
+        "name": "WLAN-Signal"
+      },
+      "wifi_signal_percent": {
+        "name": "WLAN-Signalstärke"
+      },
+      "last_restart": {
+        "name": "Letzter Neustart"
+      },
+      "multiroom_role": {
+        "name": "Multiroom-Rolle",
+        "state": {
+          "solo": "Solo",
+          "member": "Mitglied",
+          "leader": "Gruppe (Master)",
+          "unknown": "Unbekannt"
+        }
+      },
+      "crash_reports": {
+        "name": "Absturzberichte"
+      },
+      "diagnostic_status": {
+        "name": "Diagnosestatus",
+        "state": {
+          "unknown": "Unbekannt",
+          "healthy": "In Ordnung",
+          "weak_wifi": "Schwaches WLAN",
+          "network_reboot": "Netzwerk-Neustart",
+          "wifi_flapping": "WLAN-Verbindungsabbrüche",
+          "no_ip_address": "Keine IP-Adresse",
+          "watchdog": "Watchdog-Neustart",
+          "too_many_open_files": "Zu viele offene Dateien",
+          "bluetooth_gave_up": "Bluetooth-Wiederverbindung abgebrochen"
+        }
+      }
+    },
+    "switch": {
+      "transport_optimisation": {
+        "name": "Transportoptimierung"
+      }
+    },
+    "text": {
+      "speaker_name": {
+        "name": "Lautsprechername"
+      }
+    }
+  },
+  "services": {
+    "play_preset": {
+      "name": "Preset abspielen",
+      "description": "Weckt den Lautsprecher bei Bedarf auf und startet eines der 7 gespeicherten Presets.",
+      "fields": {
+        "slot": {
+          "name": "Preset-Platz",
+          "description": "Nummer des abzuspielenden Presets (1 bis 7)."
+        }
+      }
+    },
+    "save_preset": {
+      "name": "Preset speichern",
+      "description": "Speichert die aktuell laufende Quelle oder den Internetradiosender auf einem Preset-Platz (1 bis 7).",
+      "fields": {
+        "slot": {
+          "name": "Preset-Platz",
+          "description": "Nummer des zu überschreibenden Preset-Platzes (1 bis 7)."
+        }
+      }
+    },
+    "delete_preset": {
+      "name": "Preset löschen",
+      "description": "Löscht einen gespeicherten Preset-Platz (1 bis 7) auf dem Lautsprecher.",
+      "fields": {
+        "slot": {
+          "name": "Preset-Platz",
+          "description": "Nummer des zu löschenden Preset-Platzes (1 bis 7)."
+        }
+      }
+    },
+    "run_diagnostics": {
+      "name": "Diagnose ausführen",
+      "description": "Aktualisiert sofort die WLAN-Messwerte, die Google-Cast-Betriebszeit und die speicherinterne Absturzbericht-Diagnose für den Lautsprecher."
+    }
+  },
+  "issues": {
+    "wifi_instability": {
+      "title": "WLAN-Instabilität bei {name} erkannt",
+      "description": "**{name}** weist ein schwaches WLAN-Signal (`{rssi_dbm}` dBm) oder wiederholte Neustarts nach 5-minütigem Netzwerkverlust in seinen Absturzberichten auf.\n\nSo stabilisierst du den Lautsprecher:\n- Platziere den Lautsprecher oder deinen WLAN-Access-Point näher beieinander.\n- Lege im Router einen freien 2,4-GHz-Kanal (1, 6 oder 11) fest und deaktiviere automatischen Kanalwechsel sowie Band Steering.\n- Richte im Router eine feste DHCP-Reservierung für den Lautsprecher ein.\n- Klicke nach der Verbesserung auf der Geräteseite auf **Diagnose ausführen**, um den Zustand erneut zu prüfen."
+    }
+  }
+}

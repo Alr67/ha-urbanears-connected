@@ -1,0 +1,67 @@
+play_preset:
+  name: Play preset
+  description: Wake the speaker if needed and play one of the 7 stored hardware presets.
+  target:
+    entity:
+      integration: urbanears_speaker
+      domain: media_player
+  fields:
+    slot:
+      name: Preset slot
+      description: Hardware preset slot number (1 to 7).
+      required: true
+      default: 1
+      example: 1
+      selector:
+        number:
+          min: 1
+          max: 7
+          mode: box
+
+save_preset:
+  name: Save preset
+  description: Save the currently playing station or playlist into one of the 7 hardware preset slots.
+  target:
+    entity:
+      integration: urbanears_speaker
+      domain: media_player
+  fields:
+    slot:
+      name: Preset slot
+      description: Hardware preset slot number to overwrite (1 to 7).
+      required: true
+      default: 1
+      example: 1
+      selector:
+        number:
+          min: 1
+          max: 7
+          mode: box
+
+delete_preset:
+  name: Delete preset
+  description: Clear a stored preset from one of the 7 hardware preset slots.
+  target:
+    entity:
+      integration: urbanears_speaker
+      domain: media_player
+  fields:
+    slot:
+      name: Preset slot
+      description: Hardware preset slot number to clear (1 to 7).
+      required: true
+      default: 1
+      example: 1
+      selector:
+        number:
+          min: 1
+          max: 7
+          mode: box
+
+run_diagnostics:
+  name: Run diagnostics
+  description: Refresh speaker uptime, Wi-Fi signal health, and in-memory crash report analysis, optionally returning a redacted structured summary.
+  target:
+    entity:
+      integration: urbanears_speaker
+      domain: media_player

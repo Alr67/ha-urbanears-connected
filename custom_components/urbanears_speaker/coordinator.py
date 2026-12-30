@@ -1,0 +1,702 @@
+"""DataUpdateCoordinator for Urbanears Connected speakers."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import logging
+import time
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import (
+    CONF_REPAIR_ALERTS,
+    CONF_SCAN_CRASH_REPORTS,
+    CUSTOM_EQ_LABEL,
+    DEFAULT_REPAIR_ALERTS,
+    DEFAULT_SCAN_CRASH_REPORTS,
+    DOMAIN,
+    GROUP_LEADER,
+    GROUP_ROLE_NAMES,
+    GROUP_SOLO,
+    HEALTH_REFRESH_SECONDS,
+    MODE_BLUETOOTH,
+    MODE_STANDBY,
+    NODE_BT_DISCOVERABLE,
+    NODE_COLOR_PRODUCT,
+    NODE_EQ_BANDS,
+    NODE_EQ_CUSTOM_PREFIX,
+    NODE_EQ_PRESET,
+    NODE_EQ_PRESETS,
+    NODE_FRIENDLY_NAME,
+    NODE_GROUP_DEVICES,
+    NODE_GROUP_ID,
+    NODE_GROUP_MASTER_VOLUME,
+    NODE_GROUP_SINGLE,
+    NODE_GROUP_STATE,
+    NODE_LED_INTENSITY,
+    NODE_LED_INTENSITY_STEPS,
+    NODE_MODE,
+    NODE_MODEL_NAME,
+    NODE_MUTE,
+    NODE_NAV_CURRENT_PRESET,
+    NODE_PLAY_ALBUM,
+    NODE_PLAY_ARTIST,
+    NODE_PLAY_CAPS,
+    NODE_PLAY_DURATION,
+    NODE_PLAY_GRAPHIC,
+    NODE_PLAY_NAME,
+    NODE_PLAY_POSITION,
+    NODE_PLAY_REPEAT,
+    NODE_PLAY_SHUFFLE,
+    NODE_PLAY_STATUS,
+    NODE_PLAY_TEXT,
+    NODE_POWER,
+    NODE_RADIO_ID,
+    NODE_RSSI,
+    NODE_SERIAL,
+    NODE_TRANSPORT_OPTIMISATION,
+    NODE_VALID_MODES,
+    NODE_VERSION,
+    NODE_VOLUME,
+    NODE_VOLUME_STEPS,
+    PRESET_REFRESH_SECONDS,
+    SCAN_INTERVAL,
+    SIGNAL_GROUP_CHANGED,
+    SOURCE_LABELS,
+    WEAK_SIGNAL_DBM,
+)
+from .crash_reports import (
+    ReportParseError,
+    analyse_incident_archive,
+    format_iso_utc,
+    summarize_diagnostics,
+)
+from .fsapi import (
+    FsApiAuthError,
+    FsApiConnectionError,
+    FsApiError,
+    FsValue,
+    UrbanearsApi,
+    estimate_rssi_dbm,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+POLLED_NODES: tuple[str, ...] = (
+    NODE_POWER,
+    NODE_MODE,
+    NODE_VOLUME,
+    NODE_MUTE,
+    NODE_EQ_PRESET,
+    f"{NODE_EQ_CUSTOM_PREFIX}0",
+    f"{NODE_EQ_CUSTOM_PREFIX}1",
+    NODE_PLAY_STATUS,
+    NODE_PLAY_CAPS,
+    NODE_PLAY_POSITION,
+    NODE_PLAY_SHUFFLE,
+    NODE_PLAY_REPEAT,
+    NODE_PLAY_NAME,
+    NODE_PLAY_TEXT,
+    NODE_PLAY_ARTIST,
+    NODE_PLAY_ALBUM,
+    NODE_PLAY_GRAPHIC,
+    NODE_PLAY_DURATION,
+    NODE_NAV_CURRENT_PRESET,
+    NODE_BT_DISCOVERABLE,
+    NODE_TRANSPORT_OPTIMISATION,
+    NODE_GROUP_STATE,
+    NODE_GROUP_ID,
+    NODE_GROUP_MASTER_VOLUME,
+    NODE_FRIENDLY_NAME,
+    NODE_RSSI,
+)
+
+type UrbanearsConfigEntry = ConfigEntry[UrbanearsCoordinator]
+
+
+@dataclass(frozen=True, slots=True)
+class ModeInfo:
+    """An audio input mode reported by the speaker."""
+
+    key: int
+    id: str
+    label: str
+    selectable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class EqPresetInfo:
+    """An equalizer preset reported by the speaker."""
+
+    key: int
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class EqBandInfo:
+    """A customizable equalizer band (e.g., Bass, Treble)."""
+
+    index: int
+    label: str
+    minimum: int
+    maximum: int
+
+    @property
+    def node(self) -> str:
+        """Return the FSAPI node path for this band."""
+        return f"{NODE_EQ_CUSTOM_PREFIX}{self.index}"
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerInfo:
+    """Static capabilities and hardware identity discovered at setup."""
+
+    friendly_name: str
+    model: str
+    firmware: str
+    radio_id: str
+    serial: str | None
+    color_product: str | None
+    volume_steps: int
+    led_supported: bool
+    led_steps: int
+    modes: tuple[ModeInfo, ...]
+    eq_presets: tuple[EqPresetInfo, ...]
+    eq_bands: tuple[EqBandInfo, ...]
+
+
+class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
+    """Manage polling, actions, and health diagnostics for one Urbanears speaker."""
+
+    config_entry: UrbanearsConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: UrbanearsConfigEntry,
+        api: UrbanearsApi,
+    ) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=SCAN_INTERVAL,
+        )
+        self.api = api
+        self.info: SpeakerInfo = SpeakerInfo(
+            friendly_name=entry.title,
+            model="Urbanears Connected",
+            firmware="unknown",
+            radio_id=entry.unique_id or entry.entry_id,
+            serial=None,
+            color_product=None,
+            volume_steps=33,
+            led_supported=False,
+            led_steps=101,
+            modes=(),
+            eq_presets=(),
+            eq_bands=(),
+        )
+        self.presets: dict[int, dict[str, Any]] = {}
+        self.peers: list[dict[str, Any]] = []
+        self.uptime_seconds: int | None = None
+        self.last_restart: datetime | None = None
+        self.incidents_count: int = 0
+        self.diagnostics_summary: dict[str, Any] = {
+            "status": "unknown",
+            "codes": [],
+            "summary": ["Diagnostics not run yet."],
+            "advice": [],
+            "reports_analyzed": 0,
+            "reports": [],
+        }
+        self.last_diagnostics_run: datetime | None = None
+        self._last_preset_refresh: float = 0.0
+        self._last_health_refresh: float = 0.0
+        self._poll_nodes: tuple[str, ...] = POLLED_NODES
+
+    async def _async_setup(self) -> None:
+        """Fetch device identity, capabilities, and static options once."""
+        try:
+            static = await self.api.get_multiple(
+                (
+                    NODE_FRIENDLY_NAME,
+                    NODE_MODEL_NAME,
+                    NODE_VERSION,
+                    NODE_RADIO_ID,
+                    NODE_SERIAL,
+                    NODE_COLOR_PRODUCT,
+                    NODE_VOLUME_STEPS,
+                    NODE_LED_INTENSITY,
+                    NODE_LED_INTENSITY_STEPS,
+                )
+            )
+            raw_modes = await self.api.get_list(NODE_VALID_MODES, max_items=20)
+            raw_eq_presets = await self.api.get_list(NODE_EQ_PRESETS, max_items=20)
+            raw_eq_bands = await self.api.get_list(NODE_EQ_BANDS, max_items=10)
+        except FsApiAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except FsApiError as err:
+            raise UpdateFailed(str(err)) from err
+
+        modes: list[ModeInfo] = []
+        for key, fields in raw_modes:
+            mode_id = str(fields.get("id") or fields.get("label") or "").strip()
+            if not mode_id:
+                continue
+            label = SOURCE_LABELS.get(mode_id, str(fields.get("label") or mode_id))
+            selectable = bool(fields.get("selectable"))
+            modes.append(ModeInfo(key=key, id=mode_id, label=label, selectable=selectable))
+
+        eq_presets: list[EqPresetInfo] = []
+        for key, fields in raw_eq_presets:
+            label = str(fields.get("label") or "").strip()
+            if label:
+                eq_presets.append(EqPresetInfo(key=key, label=label))
+
+        eq_bands: list[EqBandInfo] = []
+        for key, fields in raw_eq_bands:
+            label = str(fields.get("label") or f"Band {key}").strip()
+            minimum = fields.get("min")
+            maximum = fields.get("max")
+            eq_bands.append(
+                EqBandInfo(
+                    index=key,
+                    label=label,
+                    minimum=minimum if isinstance(minimum, int) else -6,
+                    maximum=maximum if isinstance(maximum, int) else 6,
+                )
+            )
+
+        led_val = static.get(NODE_LED_INTENSITY)
+        led_supported = isinstance(led_val, int)
+        raw_led_steps = static.get(NODE_LED_INTENSITY_STEPS)
+        led_steps = (
+            raw_led_steps
+            if isinstance(raw_led_steps, int) and raw_led_steps > 1
+            else 101
+        )
+
+        raw_vol_steps = static.get(NODE_VOLUME_STEPS)
+        volume_steps = (
+            raw_vol_steps
+            if isinstance(raw_vol_steps, int) and raw_vol_steps > 1
+            else 33
+        )
+
+        radio_id = str(static.get(NODE_RADIO_ID) or self.config_entry.unique_id or self.config_entry.entry_id)
+
+        self.info = SpeakerInfo(
+            friendly_name=str(static.get(NODE_FRIENDLY_NAME) or self.config_entry.title),
+            model=str(static.get(NODE_MODEL_NAME) or "Urbanears Connected"),
+            firmware=str(static.get(NODE_VERSION) or "unknown"),
+            radio_id=radio_id,
+            serial=str(static[NODE_SERIAL]) if static.get(NODE_SERIAL) else None,
+            color_product=(
+                str(static[NODE_COLOR_PRODUCT]) if static.get(NODE_COLOR_PRODUCT) else None
+            ),
+            volume_steps=volume_steps,
+            led_supported=led_supported,
+            led_steps=led_steps,
+            modes=tuple(modes),
+            eq_presets=tuple(eq_presets),
+            eq_bands=tuple(eq_bands),
+        )
+
+        extra_nodes: list[str] = list(POLLED_NODES)
+        for band in eq_bands:
+            if band.node not in extra_nodes:
+                extra_nodes.append(band.node)
+        if led_supported:
+            extra_nodes.append(NODE_LED_INTENSITY)
+        self._poll_nodes = tuple(extra_nodes)
+
+    async def _async_update_data(self) -> dict[str, FsValue]:
+        """Poll current speaker state and trigger periodic slower refreshes."""
+        try:
+            data = await self.api.get_multiple(self._poll_nodes)
+        except FsApiAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except FsApiError as err:
+            raise UpdateFailed(str(err)) from err
+
+        now = time.monotonic()
+
+        if now - self._last_preset_refresh >= PRESET_REFRESH_SECONDS:
+            self._last_preset_refresh = now
+            await self._async_refresh_presets_and_peers()
+
+        if now - self._last_health_refresh >= HEALTH_REFRESH_SECONDS:
+            self._last_health_refresh = now
+            await self._async_refresh_health(data)
+
+        return data
+
+    async def _async_refresh_presets_and_peers(self) -> None:
+        """Refresh stored presets and visible multiroom peer speakers."""
+        try:
+            self.presets = await self.api.get_presets()
+        except FsApiError:
+            _LOGGER.debug("Skipping preset refresh for %s", self.info.friendly_name)
+
+        try:
+            raw_peers = await self.api.get_list(NODE_GROUP_DEVICES, max_items=20)
+            self.peers = [
+                {
+                    "name": str(fields.get("friendlyname") or "Unknown"),
+                    "role": GROUP_ROLE_NAMES.get(
+                        fields.get("grouprole")
+                        if isinstance(fields.get("grouprole"), int)
+                        else -1,
+                        "unknown",
+                    ),
+                }
+                for _, fields in raw_peers
+            ]
+        except FsApiError:
+            _LOGGER.debug("Skipping peer device refresh for %s", self.info.friendly_name)
+
+    async def _async_refresh_health(
+        self,
+        latest_data: dict[str, FsValue] | None = None,
+        *,
+        force_reports: bool = False,
+    ) -> dict[str, Any]:
+        """Refresh Cast uptime and optionally analyze stored crash reports."""
+        uptime = await self.api.get_uptime()
+        self.uptime_seconds = uptime
+        if uptime is not None:
+            self.last_restart = datetime.now(UTC) - timedelta(seconds=uptime)
+        else:
+            self.last_restart = None
+
+        scan_reports = force_reports or self.config_entry.options.get(
+            CONF_SCAN_CRASH_REPORTS, DEFAULT_SCAN_CRASH_REPORTS
+        )
+
+        data_source = latest_data if latest_data is not None else (self.data or {})
+        raw_rssi = data_source.get(NODE_RSSI)
+        current_dbm = estimate_rssi_dbm(raw_rssi) if isinstance(raw_rssi, int) else None
+
+        if not scan_reports:
+            return self.diagnostics_summary
+
+        incidents = await self.api.get_incidents()
+        self.incidents_count = len(incidents)
+        parsed_reports: list[dict[str, Any]] = []
+
+        for incident in incidents[:5]:
+            entry: dict[str, Any] = {
+                "time": format_iso_utc(
+                    incident.get("time")
+                    if isinstance(incident.get("time"), (int, float))
+                    else None
+                )
+            }
+            try:
+                blob = await self.api.download_incident(incident)
+                entry |= await self.hass.async_add_executor_job(
+                    analyse_incident_archive, blob
+                )
+            except (FsApiError, ReportParseError) as err:
+                entry["error"] = str(err)
+            parsed_reports.append(entry)
+
+        summary = summarize_diagnostics(
+            parsed_reports,
+            current_rssi_dbm=current_dbm,
+            weak_threshold_dbm=WEAK_SIGNAL_DBM,
+        )
+        self.diagnostics_summary = summary
+        self.last_diagnostics_run = datetime.now(UTC)
+        self._sync_repair_issues(summary, current_dbm)
+        return summary
+
+    def _sync_repair_issues(
+        self, summary: dict[str, Any], current_dbm: int | None
+    ) -> None:
+        """Create or clear Home Assistant Repairs issues for Wi-Fi instability."""
+        issue_id = f"wifi_instability_{self.config_entry.entry_id}"
+        alerts_enabled = self.config_entry.options.get(
+            CONF_REPAIR_ALERTS, DEFAULT_REPAIR_ALERTS
+        )
+        codes = set(summary.get("codes", []))
+        needs_alert = alerts_enabled and (
+            "network_reboot" in codes
+            or "wifi_flapping" in codes
+            or (current_dbm is not None and current_dbm <= WEAK_SIGNAL_DBM)
+        )
+
+        if needs_alert:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="wifi_instability",
+                translation_placeholders={
+                    "name": self.text_value(NODE_FRIENDLY_NAME)
+                    or self.info.friendly_name,
+                    "rssi_dbm": str(current_dbm) if current_dbm is not None else "unknown",
+                },
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    # State access helpers
+
+    def int_value(self, node: str) -> int | None:
+        """Return an integer value from the latest poll data."""
+        val = (self.data or {}).get(node)
+        return val if isinstance(val, int) else None
+
+    def text_value(self, node: str) -> str | None:
+        """Return a non-empty text value from the latest poll data."""
+        val = (self.data or {}).get(node)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return None
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if the speaker is powered on (not in standby)."""
+        return self.int_value(NODE_POWER) == 1
+
+    @property
+    def current_mode(self) -> ModeInfo | None:
+        """Return the currently active ModeInfo, if known."""
+        key = self.int_value(NODE_MODE)
+        if key is None:
+            return None
+        for mode in self.info.modes:
+            if mode.key == key:
+                return mode
+        return None
+
+    @property
+    def current_eq_preset(self) -> EqPresetInfo | None:
+        """Return the currently active EqPresetInfo, if known."""
+        key = self.int_value(NODE_EQ_PRESET)
+        if key is None:
+            return None
+        for preset in self.info.eq_presets:
+            if preset.key == key:
+                return preset
+        return None
+
+    @property
+    def rssi_percent(self) -> int | None:
+        """Return the current Wi-Fi signal percentage (0..100)."""
+        return self.int_value(NODE_RSSI)
+
+    @property
+    def rssi_dbm(self) -> int | None:
+        """Return estimated Wi-Fi signal strength in dBm."""
+        pct = self.rssi_percent
+        return estimate_rssi_dbm(pct) if pct is not None else None
+
+    @property
+    def group_role(self) -> int:
+        """Return the numeric multiroom group role (0 solo, 1 member, 2 leader)."""
+        role = self.int_value(NODE_GROUP_STATE)
+        return role if role is not None else GROUP_SOLO
+
+    @property
+    def group_role_name(self) -> str:
+        """Return the multiroom role as a string (solo/member/leader)."""
+        return GROUP_ROLE_NAMES.get(self.group_role, "unknown")
+
+    @property
+    def group_id(self) -> str | None:
+        """Return the active multiroom group id, if grouped."""
+        return self.text_value(NODE_GROUP_ID)
+
+    @property
+    def group_master_volume(self) -> int | None:
+        """Return the multiroom master volume step, if available."""
+        return self.int_value(NODE_GROUP_MASTER_VOLUME)
+
+    def find_mode_by_id(self, mode_id: str) -> ModeInfo | None:
+        """Look up a ModeInfo by its technical ID (case-insensitive)."""
+        wanted = mode_id.casefold()
+        for mode in self.info.modes:
+            if mode.id.casefold() == wanted:
+                return mode
+        return None
+
+    def find_mode_by_label(self, label: str) -> ModeInfo | None:
+        """Look up a ModeInfo by display label or technical ID (case-insensitive)."""
+        wanted = label.strip().casefold()
+        for mode in self.info.modes:
+            if mode.label.casefold() == wanted or mode.id.casefold() == wanted:
+                return mode
+        return None
+
+    def find_eq_preset_by_label(self, label: str) -> EqPresetInfo | None:
+        """Look up an EqPresetInfo by display label (case-insensitive)."""
+        wanted = label.strip().casefold()
+        for preset in self.info.eq_presets:
+            if preset.label.casefold() == wanted:
+                return preset
+        return None
+
+    # Action helpers
+
+    async def async_run(
+        self,
+        action: Callable[[], Awaitable[Any]],
+        *,
+        refresh: bool = True,
+    ) -> Any:
+        """Execute an FSAPI command, convert errors to HomeAssistantError, and refresh."""
+        try:
+            result = await action()
+        except FsApiConnectionError as err:
+            raise HomeAssistantError(f"Speaker unavailable: {err}") from err
+        except FsApiError as err:
+            raise HomeAssistantError(str(err)) from err
+        if refresh:
+            await self.async_request_refresh()
+        return result
+
+    async def async_set(self, node: str, value: int | str) -> None:
+        """Set a single FSAPI node and refresh state."""
+        await self.async_run(lambda: self.api.set(node, value))
+
+    async def async_wake(self) -> None:
+        """Power on the speaker if it is currently in standby."""
+        if not self.is_on:
+            await self.api.set(NODE_POWER, 1)
+
+    async def async_activate_mode(self, mode_id: str) -> None:
+        """Wake the speaker and switch to the given mode ID."""
+        mode = self.find_mode_by_id(mode_id)
+        if mode is None or not mode.selectable:
+            raise HomeAssistantError(f"Mode '{mode_id}' cannot be selected remotely")
+        await self.async_wake()
+        if self.int_value(NODE_MODE) != mode.key:
+            await self.api.set(NODE_MODE, mode.key)
+
+    async def async_set_eq_preset(self, label: str) -> None:
+        """Select an equalizer preset by label."""
+        preset = self.find_eq_preset_by_label(label)
+        if preset is None:
+            raise HomeAssistantError(f"Unknown equalizer preset '{label}'")
+        await self.async_set(NODE_EQ_PRESET, preset.key)
+
+    async def async_set_eq_band(self, band: EqBandInfo, value: int) -> None:
+        """Set a bass/treble band level, automatically switching to 'My EQ' first."""
+        if not band.minimum <= value <= band.maximum:
+            raise HomeAssistantError(
+                f"{band.label} must be between {band.minimum} and {band.maximum}"
+            )
+
+        async def _apply() -> None:
+            custom = self.find_eq_preset_by_label(CUSTOM_EQ_LABEL)
+            if custom is not None and self.int_value(NODE_EQ_PRESET) != custom.key:
+                await self.api.set(NODE_EQ_PRESET, custom.key)
+            await self.api.set(band.node, value)
+
+        await self.async_run(_apply)
+
+    async def async_set_led_brightness(self, level: int) -> None:
+        """Set front-panel LED intensity."""
+        max_level = self.info.led_steps - 1
+        if not 0 <= level <= max_level:
+            raise HomeAssistantError(
+                f"LED brightness must be between 0 and {max_level}"
+            )
+        await self.async_set(NODE_LED_INTENSITY, level)
+
+    async def async_start_bluetooth_pairing(self) -> None:
+        """Switch to Bluetooth and enable discoverable pairing mode (no reboot needed)."""
+
+        async def _pair() -> None:
+            await self.async_activate_mode(MODE_BLUETOOTH)
+            await self.api.set(NODE_BT_DISCOVERABLE, 1)
+
+        await self.async_run(_pair)
+
+    async def async_play_preset(self, slot_zero_based: int) -> None:
+        """Wake the speaker and play a stored preset (0..6)."""
+
+        async def _play() -> None:
+            await self.async_wake()
+            await self.api.play_preset(slot_zero_based)
+
+        await self.async_run(_play)
+
+    async def async_save_preset(self, slot_zero_based: int) -> None:
+        """Save the currently playing source/station into a preset slot (0..6)."""
+
+        async def _save() -> None:
+            await self.api.save_preset(slot_zero_based)
+            await self._async_refresh_presets_and_peers()
+
+        await self.async_run(_save)
+
+    async def async_delete_preset(self, slot_zero_based: int) -> None:
+        """Delete a stored preset slot (0..6)."""
+
+        async def _delete() -> None:
+            await self.api.delete_preset(slot_zero_based)
+            await self._async_refresh_presets_and_peers()
+
+        await self.async_run(_delete)
+
+    async def async_read_group_role(self) -> int:
+        """Read the speaker's live multiroom group role directly from FSAPI."""
+        val = await self.api.get_optional(NODE_GROUP_STATE)
+        return val if isinstance(val, int) else GROUP_SOLO
+
+    async def _async_wait_group_role(
+        self, predicate: Callable[[int], bool], *, timeout: float = 6.0
+    ) -> int:
+        deadline = time.monotonic() + timeout
+        role = await self.async_read_group_role()
+        while not predicate(role) and time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            role = await self.async_read_group_role()
+        return role
+
+    async def async_set_multi(self, multi: bool) -> None:
+        """Toggle the speaker's Multiroom (SOLO/MULTI) state."""
+        current = await self.async_read_group_role()
+        is_grouped = current != GROUP_SOLO
+        if is_grouped == multi:
+            return
+        await self.api.set(NODE_GROUP_SINGLE, 1 if multi else 0)
+        await self._async_wait_group_role(
+            lambda r: (r != GROUP_SOLO) == multi, timeout=6.0
+        )
+        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+
+    async def async_lead_group(self) -> None:
+        """Ensure this speaker becomes the Multiroom group leader."""
+        role = await self.async_read_group_role()
+        if role == GROUP_LEADER:
+            return
+        if role != GROUP_SOLO:
+            await self.async_set_multi(False)
+            await asyncio.sleep(0.5)
+        await self.api.set(NODE_GROUP_SINGLE, 1)
+        await self._async_wait_group_role(lambda r: r == GROUP_LEADER, timeout=6.0)
+        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+
+    async def async_run_diagnostics(self, *, force: bool = True) -> dict[str, Any]:
+        """Run crash report & Wi-Fi diagnostics now and notify all entities."""
+        summary = await self._async_refresh_health(force_reports=force)
+        self._last_health_refresh = time.monotonic()
+        self.async_update_listeners()
+        return summary

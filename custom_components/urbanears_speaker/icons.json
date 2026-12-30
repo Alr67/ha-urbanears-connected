@@ -1,0 +1,75 @@
+{
+  "entity": {
+    "button": {
+      "bluetooth_pairing": {
+        "default": "mdi:bluetooth-connect"
+      },
+      "run_diagnostics": {
+        "default": "mdi:stethoscope"
+      }
+    },
+    "number": {
+      "bass": {
+        "default": "mdi:tune-vertical"
+      },
+      "treble": {
+        "default": "mdi:tune-vertical-variant"
+      },
+      "led_brightness": {
+        "default": "mdi:brightness-6"
+      }
+    },
+    "select": {
+      "equalizer": {
+        "default": "mdi:equalizer"
+      },
+      "preset": {
+        "default": "mdi:playlist-music"
+      }
+    },
+    "sensor": {
+      "wifi_signal": {
+        "default": "mdi:wifi"
+      },
+      "wifi_signal_percent": {
+        "default": "mdi:wifi-strength-outline"
+      },
+      "last_restart": {
+        "default": "mdi:restart"
+      },
+      "multiroom_role": {
+        "default": "mdi:speaker-multiple"
+      },
+      "crash_reports": {
+        "default": "mdi:file-document-alert-outline"
+      },
+      "diagnostic_status": {
+        "default": "mdi:heart-pulse"
+      }
+    },
+    "switch": {
+      "transport_optimisation": {
+        "default": "mdi:sine-wave"
+      }
+    },
+    "text": {
+      "speaker_name": {
+        "default": "mdi:rename-box"
+      }
+    }
+  },
+  "services": {
+    "play_preset": {
+      "service": "mdi:play-box-outline"
+    },
+    "save_preset": {
+      "service": "mdi:content-save-outline"
+    },
+    "delete_preset": {
+      "service": "mdi:delete-outline"
+    },
+    "run_diagnostics": {
+      "service": "mdi:stethoscope"
+    }
+  }
+}

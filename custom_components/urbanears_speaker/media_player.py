@@ -1,0 +1,546 @@
+"""Media player platform for Urbanears Connected speakers."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import IntFlag
+from typing import Any
+
+from homeassistant.components.media_player import (
+    BrowseMedia,
+    MediaPlayerDeviceClass,
+    MediaPlayerEntity,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+    RepeatMode,
+)
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import (
+    async_dispatcher_connect,
+    async_dispatcher_send,
+)
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
+
+try:
+    from homeassistant.components.media_player import (
+        SearchMedia,
+        SearchMediaQuery,
+    )
+except ImportError:  # Home Assistant < 2025.6
+    SearchMedia = None  # type: ignore[assignment, misc]
+    SearchMediaQuery = None  # type: ignore[assignment, misc]
+
+from .browse_media import (
+    async_browse_speaker_media,
+    async_play_speaker_media,
+    async_search_speaker_media,
+)
+from .const import (
+    DOMAIN,
+    GROUP_LEADER,
+    GROUP_SOLO,
+    NODE_MUTE,
+    NODE_PLAY_ALBUM,
+    NODE_PLAY_ARTIST,
+    NODE_PLAY_CAPS,
+    NODE_PLAY_CONTROL,
+    NODE_PLAY_DURATION,
+    NODE_PLAY_GRAPHIC,
+    NODE_PLAY_NAME,
+    NODE_PLAY_POSITION,
+    NODE_PLAY_REPEAT,
+    NODE_PLAY_SHUFFLE,
+    NODE_PLAY_STATUS,
+    NODE_PLAY_TEXT,
+    NODE_POWER,
+    NODE_VOLUME,
+    SIGNAL_GROUP_CHANGED,
+)
+from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
+from .entity import UrbanearsEntity
+
+PARALLEL_UPDATES = 1
+
+# Frontier Silicon netRemote.play.control action codes
+CONTROL_STOP = 0
+CONTROL_PLAY = 1
+CONTROL_PAUSE = 2
+CONTROL_NEXT = 3
+CONTROL_PREVIOUS = 4
+
+# Frontier Silicon netRemote.play.status states
+PLAY_STATUS_IDLE = 0
+PLAY_STATUS_BUFFERING = 1
+PLAY_STATUS_PLAYING = 2
+PLAY_STATUS_PAUSED = 3
+PLAY_STATUS_REBUFFERING = 4
+PLAY_STATUS_ERROR = 5
+PLAY_STATUS_STOPPED = 6
+
+_SEARCH_MEDIA_FEATURE: MediaPlayerEntityFeature = getattr(
+    MediaPlayerEntityFeature, "SEARCH_MEDIA", MediaPlayerEntityFeature(0)
+)
+
+_BASE_FEATURES: MediaPlayerEntityFeature = (
+    MediaPlayerEntityFeature.TURN_ON
+    | MediaPlayerEntityFeature.TURN_OFF
+    | MediaPlayerEntityFeature.VOLUME_SET
+    | MediaPlayerEntityFeature.VOLUME_STEP
+    | MediaPlayerEntityFeature.VOLUME_MUTE
+    | MediaPlayerEntityFeature.SELECT_SOURCE
+    | MediaPlayerEntityFeature.SELECT_SOUND_MODE
+    | MediaPlayerEntityFeature.GROUPING
+    | MediaPlayerEntityFeature.BROWSE_MEDIA
+    | MediaPlayerEntityFeature.PLAY_MEDIA
+    | _SEARCH_MEDIA_FEATURE
+)
+
+
+class PlayCaps(IntFlag):
+    """Bitmask flags reported by Frontier Silicon netRemote.play.caps."""
+
+    STOP = 1
+    PLAY = 2
+    PAUSE = 4
+    NEXT = 8
+    PREV = 16
+    SEEK = 32
+    SHUFFLE = 64
+    REPEAT = 128
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: UrbanearsConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up the Urbanears Connected media player entity."""
+    async_add_entities([UrbanearsMediaPlayer(entry.runtime_data)])
+
+
+class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
+    """Main media player entity representing an Urbanears Connected speaker."""
+
+    _attr_name = None
+    _attr_device_class = MediaPlayerDeviceClass.SPEAKER
+
+    def __init__(self, coordinator: UrbanearsCoordinator) -> None:
+        super().__init__(coordinator, key=None)
+        self._media_position: int | None = None
+        self._media_position_updated_at: datetime | None = None
+        self._sync_media_position()
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to multiroom group state updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_GROUP_CHANGED,
+                self._handle_group_changed,
+            )
+        )
+
+    @callback
+    def _handle_group_changed(self) -> None:
+        """Refresh entity state when any speaker changes multiroom group membership."""
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Update tracked media position whenever fresh poll data arrives."""
+        self._sync_media_position()
+        super()._handle_coordinator_update()
+
+    def _sync_media_position(self) -> None:
+        pos_ms = self.coordinator.int_value(NODE_PLAY_POSITION)
+        current_state = self.state
+        if (
+            pos_ms is not None
+            and pos_ms >= 0
+            and current_state
+            in (
+                MediaPlayerState.PLAYING,
+                MediaPlayerState.PAUSED,
+                MediaPlayerState.BUFFERING,
+            )
+        ):
+            pos_sec = pos_ms // 1000
+            if (
+                pos_sec != self._media_position
+                or current_state == MediaPlayerState.PLAYING
+                or self._media_position_updated_at is None
+            ):
+                self._media_position = pos_sec
+                self._media_position_updated_at = dt_util.utcnow()
+        else:
+            self._media_position = None
+            self._media_position_updated_at = None
+
+    @property
+    def _max_volume_step(self) -> int:
+        return max(self.coordinator.info.volume_steps - 1, 1)
+
+    @property
+    def _play_caps(self) -> PlayCaps:
+        raw = self.coordinator.int_value(NODE_PLAY_CAPS)
+        if not raw or raw < 0:
+            return PlayCaps(0)
+        return PlayCaps(raw & 0xFF)
+
+    @property
+    def supported_features(self) -> MediaPlayerEntityFeature:
+        """Return supported features combining static capabilities and play.caps."""
+        features = _BASE_FEATURES
+        caps = self._play_caps
+        if PlayCaps.STOP in caps:
+            features |= MediaPlayerEntityFeature.STOP
+        if PlayCaps.PLAY in caps:
+            features |= MediaPlayerEntityFeature.PLAY
+        if PlayCaps.PAUSE in caps:
+            features |= MediaPlayerEntityFeature.PAUSE
+        if PlayCaps.NEXT in caps:
+            features |= MediaPlayerEntityFeature.NEXT_TRACK
+        if PlayCaps.PREV in caps:
+            features |= MediaPlayerEntityFeature.PREVIOUS_TRACK
+        if PlayCaps.SEEK in caps:
+            features |= MediaPlayerEntityFeature.SEEK
+        if PlayCaps.SHUFFLE in caps:
+            features |= MediaPlayerEntityFeature.SHUFFLE_SET
+        if PlayCaps.REPEAT in caps:
+            features |= MediaPlayerEntityFeature.REPEAT_SET
+        return features
+
+    @property
+    def state(self) -> MediaPlayerState:
+        """Return the current playback/power state."""
+        if not self.coordinator.is_on:
+            return MediaPlayerState.OFF
+
+        play_status = self.coordinator.int_value(NODE_PLAY_STATUS)
+        if play_status == PLAY_STATUS_PLAYING:
+            return MediaPlayerState.PLAYING
+        if play_status == PLAY_STATUS_PAUSED:
+            return MediaPlayerState.PAUSED
+        if play_status in (PLAY_STATUS_BUFFERING, PLAY_STATUS_REBUFFERING):
+            return MediaPlayerState.BUFFERING
+        if play_status in (
+            PLAY_STATUS_IDLE,
+            PLAY_STATUS_ERROR,
+            PLAY_STATUS_STOPPED,
+            None,
+        ):
+            return MediaPlayerState.IDLE
+        return MediaPlayerState.IDLE
+
+    @property
+    def volume_level(self) -> float | None:
+        """Return volume level in 0.0..1.0."""
+        raw = self.coordinator.int_value(NODE_VOLUME)
+        if raw is None:
+            return None
+        clamped = min(max(raw, 0), self._max_volume_step)
+        return round(clamped / self._max_volume_step, 4)
+
+    @property
+    def volume_step(self) -> float:
+        """Return the step size for one hardware volume tick."""
+        return 1.0 / self._max_volume_step
+
+    @property
+    def is_volume_muted(self) -> bool | None:
+        """Return True if volume is muted."""
+        raw = self.coordinator.int_value(NODE_MUTE)
+        return None if raw is None else bool(raw)
+
+    @property
+    def source(self) -> str | None:
+        """Return the currently active source label."""
+        if not self.coordinator.is_on:
+            return None
+        mode = self.coordinator.current_mode
+        return mode.label if mode is not None else None
+
+    @property
+    def source_list(self) -> list[str]:
+        """Return selectable input sources by friendly label."""
+        return [mode.label for mode in self.coordinator.info.modes if mode.selectable]
+
+    @property
+    def sound_mode(self) -> str | None:
+        """Return the active equalizer preset label."""
+        preset = self.coordinator.current_eq_preset
+        return preset.label if preset is not None else None
+
+    @property
+    def sound_mode_list(self) -> list[str]:
+        """Return all available equalizer preset labels."""
+        return [preset.label for preset in self.coordinator.info.eq_presets]
+
+    @property
+    def media_title(self) -> str | None:
+        """Return the current track title or station name."""
+        return self.coordinator.text_value(
+            NODE_PLAY_NAME
+        ) or self.coordinator.text_value(NODE_PLAY_TEXT)
+
+    @property
+    def media_artist(self) -> str | None:
+        """Return the current artist or secondary station text."""
+        artist = self.coordinator.text_value(NODE_PLAY_ARTIST)
+        if artist:
+            return artist
+        name = self.coordinator.text_value(NODE_PLAY_NAME)
+        text = self.coordinator.text_value(NODE_PLAY_TEXT)
+        if name and text and text != name:
+            return text
+        return None
+
+    @property
+    def media_album_name(self) -> str | None:
+        """Return the current album name."""
+        return self.coordinator.text_value(NODE_PLAY_ALBUM)
+
+    @property
+    def media_image_url(self) -> str | None:
+        """Return the current cover art or station logo URL."""
+        url = self.coordinator.text_value(NODE_PLAY_GRAPHIC)
+        if url and url.startswith(("http://", "https://")):
+            return url
+        return None
+
+    @property
+    def media_duration(self) -> int | None:
+        """Return the duration of the current track in seconds."""
+        dur_ms = self.coordinator.int_value(NODE_PLAY_DURATION)
+        if dur_ms is None or dur_ms <= 0:
+            return None
+        return dur_ms // 1000
+
+    @property
+    def media_position(self) -> int | None:
+        """Return the playback position of the current track in seconds."""
+        return self._media_position
+
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        """Return the UTC timestamp when media_position was last updated."""
+        return self._media_position_updated_at
+
+    @property
+    def shuffle(self) -> bool | None:
+        """Return True if shuffle is enabled."""
+        raw = self.coordinator.int_value(NODE_PLAY_SHUFFLE)
+        return None if raw is None else bool(raw)
+
+    @property
+    def repeat(self) -> RepeatMode | None:
+        """Return the current repeat mode."""
+        raw = self.coordinator.int_value(NODE_PLAY_REPEAT)
+        if raw is None:
+            return None
+        return RepeatMode.ALL if raw else RepeatMode.OFF
+
+    def _loaded_coordinators(self) -> list[UrbanearsCoordinator]:
+        """Return all loaded Urbanears coordinators across config entries."""
+        coordinators: list[UrbanearsCoordinator] = []
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.state is not ConfigEntryState.LOADED:
+                continue
+            coord = getattr(entry, "runtime_data", None)
+            if isinstance(coord, UrbanearsCoordinator):
+                coordinators.append(coord)
+        return coordinators
+
+    def _entity_id_for_coordinator(self, coord: UrbanearsCoordinator) -> str | None:
+        if coord is self.coordinator and self.entity_id:
+            return self.entity_id
+        registry = er.async_get(self.hass)
+        return registry.async_get_entity_id("media_player", DOMAIN, coord.info.radio_id)
+
+    def _same_group(self, other: UrbanearsCoordinator) -> bool:
+        if other.group_role == GROUP_SOLO:
+            return False
+        my_gid = self.coordinator.group_id
+        other_gid = other.group_id
+        if my_gid and other_gid:
+            return my_gid == other_gid
+        return True
+
+    @property
+    def group_members(self) -> list[str] | None:
+        """Return grouped speaker entity IDs with the group leader listed first."""
+        if self.coordinator.group_role == GROUP_SOLO:
+            return None
+
+        leaders: list[str] = []
+        members: list[str] = []
+        for coord in self._loaded_coordinators():
+            if not self._same_group(coord):
+                continue
+            ent_id = self._entity_id_for_coordinator(coord)
+            if not ent_id:
+                continue
+            if coord.group_role == GROUP_LEADER:
+                leaders.append(ent_id)
+            else:
+                members.append(ent_id)
+
+        ordered = leaders + members
+        if self.entity_id and self.entity_id not in ordered:
+            if self.coordinator.group_role == GROUP_LEADER:
+                ordered.insert(0, self.entity_id)
+            else:
+                ordered.append(self.entity_id)
+        return ordered or None
+
+    async def async_turn_on(self) -> None:
+        """Wake the speaker from standby."""
+        await self.coordinator.async_set(NODE_POWER, 1)
+
+    async def async_turn_off(self) -> None:
+        """Put the speaker into standby."""
+        await self.coordinator.async_set(NODE_POWER, 0)
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        """Set volume level (0.0..1.0)."""
+        clamped = min(max(volume, 0.0), 1.0)
+        step = round(clamped * self._max_volume_step)
+        await self.coordinator.async_set(NODE_VOLUME, step)
+
+    async def async_volume_up(self) -> None:
+        """Increase volume by one hardware step."""
+        current = self.coordinator.int_value(NODE_VOLUME) or 0
+        await self.coordinator.async_set(
+            NODE_VOLUME, min(current + 1, self._max_volume_step)
+        )
+
+    async def async_volume_down(self) -> None:
+        """Decrease volume by one hardware step."""
+        current = self.coordinator.int_value(NODE_VOLUME) or 0
+        await self.coordinator.async_set(NODE_VOLUME, max(current - 1, 0))
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        """Mute or unmute the speaker."""
+        await self.coordinator.async_set(NODE_MUTE, 1 if mute else 0)
+
+    async def async_select_source(self, source: str) -> None:
+        """Wake the speaker and switch to the requested source."""
+        mode = self.coordinator.find_mode_by_label(source)
+        if mode is None or not mode.selectable:
+            raise HomeAssistantError(f"Source '{source}' is not available")
+        await self.coordinator.async_run(
+            lambda: self.coordinator.async_activate_mode(mode.id)
+        )
+
+    async def async_select_sound_mode(self, sound_mode: str) -> None:
+        """Select an equalizer preset."""
+        await self.coordinator.async_set_eq_preset(sound_mode)
+
+    async def async_media_play(self) -> None:
+        """Send Play command."""
+        await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_PLAY)
+
+    async def async_media_pause(self) -> None:
+        """Send Pause command."""
+        await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_PAUSE)
+
+    async def async_media_stop(self) -> None:
+        """Send Stop command."""
+        await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_STOP)
+
+    async def async_media_next_track(self) -> None:
+        """Send Next Track command."""
+        await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_NEXT)
+
+    async def async_media_previous_track(self) -> None:
+        """Send Previous Track command."""
+        await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_PREVIOUS)
+
+    async def async_media_seek(self, position: float) -> None:
+        """Seek to a playback position in seconds."""
+        position_ms = max(0, round(position * 1000))
+        await self.coordinator.async_set(NODE_PLAY_POSITION, position_ms)
+
+    async def async_set_shuffle(self, shuffle: bool) -> None:
+        """Enable or disable shuffle."""
+        await self.coordinator.async_set(NODE_PLAY_SHUFFLE, 1 if shuffle else 0)
+
+    async def async_set_repeat(self, repeat: RepeatMode) -> None:
+        """Set repeat mode."""
+        await self.coordinator.async_set(
+            NODE_PLAY_REPEAT, 0 if repeat == RepeatMode.OFF else 1
+        )
+
+    async def async_join_players(self, group_members: list[str]) -> None:
+        """Make this speaker the multiroom leader and join the requested speakers."""
+        by_entity_id: dict[str, UrbanearsCoordinator] = {}
+        for coord in self._loaded_coordinators():
+            ent_id = self._entity_id_for_coordinator(coord)
+            if ent_id:
+                by_entity_id[ent_id] = coord
+
+        targets: list[UrbanearsCoordinator] = []
+        for member_id in group_members:
+            if member_id == self.entity_id:
+                continue
+            target = by_entity_id.get(member_id)
+            if target is None:
+                raise HomeAssistantError(
+                    f"Cannot group '{member_id}': speaker is not a loaded Urbanears device"
+                )
+            if target not in targets:
+                targets.append(target)
+
+        await self.coordinator.async_run(self.coordinator.async_lead_group)
+        for member in targets:
+            await member.async_run(lambda m=member: m.async_set_multi(True))
+        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+
+    async def async_unjoin_player(self) -> None:
+        """Remove this speaker from its multiroom group (dissolving it if leader)."""
+        role = await self.coordinator.async_run(
+            self.coordinator.async_read_group_role, refresh=False
+        )
+        if role == GROUP_LEADER:
+            peers = [
+                coord
+                for coord in self._loaded_coordinators()
+                if coord is not self.coordinator and self._same_group(coord)
+            ]
+            for peer in peers:
+                await peer.async_run(lambda p=peer: p.async_set_multi(False))
+
+        await self.coordinator.async_run(lambda: self.coordinator.async_set_multi(False))
+        async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+
+    async def async_browse_media(
+        self,
+        media_content_type: str | None = None,
+        media_content_id: str | None = None,
+    ) -> BrowseMedia:
+        """Browse stored presets and the Internet Radio directory."""
+        return await async_browse_speaker_media(
+            self.coordinator, media_content_type, media_content_id
+        )
+
+    async def async_search_media(
+        self,
+        query: SearchMediaQuery,
+    ) -> SearchMedia:
+        """Search presets and Internet Radio stations."""
+        results = await async_search_speaker_media(self.coordinator, query.search_query)
+        return SearchMedia(result=results)
+
+    async def async_play_media(
+        self,
+        media_type: str,
+        media_id: str,
+        **kwargs: Any,
+    ) -> None:
+        """Play a preset, browsed radio station, or station searched by name."""
+        await async_play_speaker_media(self.coordinator, media_type, media_id)

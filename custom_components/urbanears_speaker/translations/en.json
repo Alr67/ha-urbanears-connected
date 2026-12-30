@@ -1,0 +1,228 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Urbanears speaker",
+        "description": "Enter the local IP address or hostname and PIN of your Urbanears Connected speaker, or enable Wi-Fi provisioning to set up a new or factory-reset speaker.",
+        "data": {
+          "host": "Host",
+          "pin": "PIN",
+          "provision": "Set up a new speaker over Wi-Fi"
+        },
+        "data_description": {
+          "host": "Local IP address (for example, 192.0.2.10) or hostname of the speaker.",
+          "pin": "Local FSAPI PIN of the speaker (default: 1234).",
+          "provision": "Open the Wi-Fi setup wizard for a speaker broadcasting its setup access point."
+        }
+      },
+      "zeroconf_confirm": {
+        "title": "Confirm Urbanears speaker",
+        "description": "Do you want to add **{name}** (`{host}`) to Home Assistant?",
+        "data": {
+          "pin": "PIN"
+        },
+        "data_description": {
+          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Urbanears speaker",
+        "description": "Update the local IP address, hostname, or PIN for your Urbanears Connected speaker.",
+        "data": {
+          "host": "Host",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "host": "Local IP address or hostname of the speaker.",
+          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Urbanears speaker",
+        "description": "The PIN for **{name}** (`{host}`) was rejected. Enter the updated FSAPI PIN.",
+        "data": {
+          "pin": "PIN"
+        },
+        "data_description": {
+          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+        }
+      },
+      "provision": {
+        "title": "Connect to speaker setup Wi-Fi",
+        "description": "Connect your device to the speaker's setup Wi-Fi network, then enter the speaker's setup IP address and PIN to scan for available Wi-Fi networks.",
+        "data": {
+          "host": "Setup host",
+          "pin": "PIN"
+        },
+        "data_description": {
+          "host": "IP address of the speaker while in Wi-Fi setup mode.",
+          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+        }
+      },
+      "provision_wifi": {
+        "title": "Configure speaker Wi-Fi",
+        "description": "Choose the Wi-Fi network your speaker should join and optionally give it a friendly name.",
+        "data": {
+          "ssid": "Wi-Fi network (SSID)",
+          "passphrase": "Wi-Fi password",
+          "name": "Speaker name"
+        },
+        "data_description": {
+          "ssid": "Select the 2.4 GHz or 5 GHz Wi-Fi network for the speaker.",
+          "passphrase": "Password for the selected Wi-Fi network (leave empty for open networks).",
+          "name": "Optional friendly name shown in Home Assistant, Spotify, and Cast."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the speaker. Verify that it is powered on and reachable on your local network.",
+      "invalid_auth": "Invalid PIN. Check the speaker's FSAPI PIN (default is 1234).",
+      "invalid_host": "Invalid host. Enter a private local IPv4 address or local hostname.",
+      "no_networks": "No Wi-Fi networks were found by the speaker. Move it closer to your router and try again.",
+      "provision_failed": "Failed to apply Wi-Fi settings to the speaker. Verify the password and try again.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This speaker is already configured.",
+      "reconfigure_successful": "Speaker configuration updated successfully.",
+      "reauth_successful": "Speaker PIN updated successfully.",
+      "wrong_device": "The speaker at this address does not match the original device.",
+      "provisioned": "Wi-Fi settings have been sent to the speaker. Reconnect to your home network; Home Assistant will discover the speaker automatically once it joins.",
+      "cannot_connect": "Failed to connect to the speaker."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Urbanears Connected options",
+        "description": "Configure periodic health diagnostics and repair alerts for this speaker.",
+        "data": {
+          "scan_crash_reports": "Scan speaker crash reports",
+          "repair_alerts": "Create repair alerts for Wi-Fi instability"
+        },
+        "data_description": {
+          "scan_crash_reports": "Periodically analyze crash archives strictly in memory (never written to disk, private data redacted) to detect network reboots, flapping, or watchdog restarts.",
+          "repair_alerts": "Automatically raise a Home Assistant Repair issue when weak Wi-Fi or repeated network-loss reboots are detected."
+        }
+      }
+    }
+  },
+  "entity": {
+    "button": {
+      "bluetooth_pairing": {
+        "name": "Bluetooth pairing"
+      },
+      "run_diagnostics": {
+        "name": "Run diagnostics"
+      }
+    },
+    "number": {
+      "bass": {
+        "name": "Bass"
+      },
+      "treble": {
+        "name": "Treble"
+      },
+      "led_brightness": {
+        "name": "LED brightness"
+      }
+    },
+    "select": {
+      "equalizer": {
+        "name": "Equalizer"
+      },
+      "preset": {
+        "name": "Preset"
+      }
+    },
+    "sensor": {
+      "wifi_signal": {
+        "name": "Wi-Fi signal"
+      },
+      "wifi_signal_percent": {
+        "name": "Wi-Fi signal strength"
+      },
+      "last_restart": {
+        "name": "Last restart"
+      },
+      "multiroom_role": {
+        "name": "Multiroom role",
+        "state": {
+          "solo": "Solo",
+          "member": "Member",
+          "leader": "Leader",
+          "unknown": "Unknown"
+        }
+      },
+      "crash_reports": {
+        "name": "Crash reports"
+      },
+      "diagnostic_status": {
+        "name": "Diagnostic status",
+        "state": {
+          "unknown": "Unknown",
+          "healthy": "Healthy",
+          "weak_wifi": "Weak Wi-Fi",
+          "network_reboot": "Network reboot",
+          "wifi_flapping": "Wi-Fi flapping",
+          "no_ip_address": "No IP address",
+          "watchdog": "Watchdog restart",
+          "too_many_open_files": "Too many open files",
+          "bluetooth_gave_up": "Bluetooth reconnect gave up"
+        }
+      }
+    },
+    "switch": {
+      "transport_optimisation": {
+        "name": "Transport optimisation"
+      }
+    },
+    "text": {
+      "speaker_name": {
+        "name": "Speaker name"
+      }
+    }
+  },
+  "services": {
+    "play_preset": {
+      "name": "Play preset",
+      "description": "Wake the speaker if needed and start playing one of the 7 stored presets.",
+      "fields": {
+        "slot": {
+          "name": "Preset slot",
+          "description": "Preset slot number to play (1 to 7)."
+        }
+      }
+    },
+    "save_preset": {
+      "name": "Save preset",
+      "description": "Save the currently playing source or internet radio station to a preset slot (1 to 7).",
+      "fields": {
+        "slot": {
+          "name": "Preset slot",
+          "description": "Preset slot number to overwrite (1 to 7)."
+        }
+      }
+    },
+    "delete_preset": {
+      "name": "Delete preset",
+      "description": "Clear a stored preset slot (1 to 7) on the speaker.",
+      "fields": {
+        "slot": {
+          "name": "Preset slot",
+          "description": "Preset slot number to delete (1 to 7)."
+        }
+      }
+    },
+    "run_diagnostics": {
+      "name": "Run diagnostics",
+      "description": "Immediately refresh Wi-Fi health metrics, Google Cast uptime, and in-memory crash report diagnostics for the speaker."
+    }
+  },
+  "issues": {
+    "wifi_instability": {
+      "title": "Wi-Fi instability detected on {name}",
+      "description": "**{name}** is experiencing weak Wi-Fi signal (`{rssi_dbm}` dBm) or repeated 5-minute network-loss reboots recorded in its crash reports.\n\nTo stabilize the speaker:\n- Move the speaker or your Wi-Fi access point closer together.\n- Pin your router to a clean 2.4 GHz channel (1, 6, or 11) and disable automatic channel switching and band steering.\n- Assign a static DHCP reservation for the speaker in your router.\n- After improving the signal, press **Run diagnostics** on the device page to verify recovery."
+    }
+  }
+}

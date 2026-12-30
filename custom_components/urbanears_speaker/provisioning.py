@@ -1,0 +1,294 @@
+"""Optional Wi-Fi provisioning helper for Urbanears Connected speakers in setup mode.
+
+Works on all Home Assistant installation types without host Wi-Fi access:
+connect to the speaker's setup access point (or provide the speaker's setup IP,
+typically 192.168.1.1 or 10.10.10.1), scan available networks, and submit
+RSA-encrypted Wi-Fi credentials over FSAPI.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import logging
+from typing import Any
+
+import aiohttp
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+
+from .const import (
+    DEFAULT_PIN,
+    DEFAULT_PORT,
+    NODE_FRIENDLY_NAME,
+    NODE_MODEL_NAME,
+    NODE_RADIO_ID,
+)
+from .fsapi import (
+    FsApiAuthError,
+    FsApiConnectionError,
+    FsApiError,
+    UrbanearsApi,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+DEFAULT_SETUP_HOSTS: tuple[str, ...] = ("192.168.1.1", "10.10.10.1")
+DEFAULT_SETUP_HOST: str = DEFAULT_SETUP_HOSTS[0]
+
+NODE_RSA_PUBLIC_KEY = "sys.rsa.publicKey"
+NODE_WLAN_SCAN = "sys.net.wlan.scan"
+NODE_WLAN_SCAN_LIST = "sys.net.wlan.scanList"
+NODE_WLAN_SELECT_AP = "sys.net.wlan.selectAP"
+NODE_WLAN_SET_PASSPHRASE = "sys.net.wlan.setPassphrase"
+NODE_NET_COMMIT_CHANGES = "sys.net.commitChanges"
+
+_SECURITY_LABELS: dict[int, str] = {
+    0: "Open",
+    1: "WEP",
+    2: "WPA",
+    3: "WPA2",
+    4: "WPA/WPA2",
+}
+
+
+class ProvisioningError(Exception):
+    """Raised when speaker Wi-Fi provisioning fails."""
+
+
+def _load_rsa_public_key(public_key_hex_or_b64: str) -> RSAPublicKey:
+    """Load an RSA public key from PEM, hex-encoded DER, or base64-encoded DER."""
+    cleaned = public_key_hex_or_b64.strip()
+    if not cleaned:
+        raise ProvisioningError("Speaker returned an empty RSA public key")
+
+    key: Any = None
+    if cleaned.startswith("-----BEGIN"):
+        try:
+            key = serialization.load_pem_public_key(cleaned.encode("ascii"))
+        except (ValueError, TypeError, UnsupportedAlgorithm) as err:
+            raise ProvisioningError(f"Invalid PEM RSA public key: {err}") from err
+    else:
+        compact = "".join(cleaned.split())
+        der_candidates: list[bytes] = []
+
+        # Try hex-encoded DER first when the payload is strictly hexadecimal.
+        hex_candidate = compact.replace(":", "")
+        if len(hex_candidate) % 2 == 0 and all(
+            ch in "0123456789abcdefABCDEF" for ch in hex_candidate
+        ):
+            try:
+                der_candidates.append(bytes.fromhex(hex_candidate))
+            except ValueError:
+                pass
+
+        # Also try base64-encoded DER (handling missing padding gracefully).
+        padded_b64 = compact + ("=" * (-len(compact) % 4))
+        try:
+            der_candidates.append(base64.b64decode(padded_b64, validate=True))
+        except (binascii.Error, ValueError):
+            pass
+
+        last_err: Exception | None = None
+        for der_bytes in der_candidates:
+            try:
+                key = serialization.load_der_public_key(der_bytes)
+                break
+            except (ValueError, TypeError, UnsupportedAlgorithm) as err:
+                last_err = err
+
+        if key is None:
+            raise ProvisioningError(
+                f"Unable to parse speaker RSA public key: {last_err or 'invalid encoding'}"
+            ) from last_err
+
+    if not isinstance(key, RSAPublicKey):
+        raise ProvisioningError("Speaker public key is not an RSA key")
+
+    return key
+
+
+def encrypt_passphrase(public_key_hex_or_b64: str, passphrase: str) -> str:
+    """Encrypt a Wi-Fi passphrase using the speaker's RSA public key (PKCS1v15).
+
+    Accepts PEM, hex-encoded DER, or base64-encoded DER from ``sys.rsa.publicKey``
+    and returns a base64-encoded ciphertext string suitable for
+    ``sys.net.wlan.setPassphrase``.
+    """
+    public_key = _load_rsa_public_key(public_key_hex_or_b64)
+    try:
+        ciphertext = public_key.encrypt(
+            passphrase.encode("utf-8"),
+            padding.PKCS1v15(),
+        )
+    except (ValueError, TypeError, UnsupportedAlgorithm) as err:
+        raise ProvisioningError(f"Failed to encrypt Wi-Fi passphrase: {err}") from err
+    return base64.b64encode(ciphertext).decode("ascii")
+
+
+def _format_security(fields: dict[str, Any]) -> str:
+    """Extract a readable Wi-Fi security description from scanList fields."""
+    raw = (
+        fields.get("privacy")
+        if fields.get("privacy") is not None
+        else fields.get("security")
+        if fields.get("security") is not None
+        else fields.get("encType")
+        if fields.get("encType") is not None
+        else fields.get("encryption")
+    )
+    if isinstance(raw, int):
+        return _SECURITY_LABELS.get(raw, str(raw))
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "unknown"
+
+
+class SpeakerProvisioner:
+    """Manage Wi-Fi setup for an Urbanears speaker in AP/provisioning mode."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        host: str = DEFAULT_SETUP_HOST,
+        pin: str = DEFAULT_PIN,
+        *,
+        port: int = DEFAULT_PORT,
+    ) -> None:
+        self.api = UrbanearsApi(session, host, pin, port=port)
+
+    async def identify(self) -> dict[str, str]:
+        """Read basic speaker identity in setup mode."""
+        values = await self.api.get_multiple(
+            (NODE_FRIENDLY_NAME, NODE_MODEL_NAME, NODE_RADIO_ID)
+        )
+        return {
+            "friendly_name": str(
+                values.get(NODE_FRIENDLY_NAME)
+                or values.get(NODE_MODEL_NAME)
+                or "Urbanears Speaker"
+            ).strip(),
+            "model": str(values.get(NODE_MODEL_NAME) or "Urbanears Connected").strip(),
+            "radio_id": str(values.get(NODE_RADIO_ID) or "").strip(),
+        }
+
+    async def scan_networks(self, *, wait_seconds: float = 4.0) -> list[dict[str, Any]]:
+        """Trigger a Wi-Fi scan on the speaker and return discovered networks."""
+        try:
+            await self.api.set(NODE_WLAN_SCAN, 1)
+        except (FsApiAuthError, FsApiConnectionError):
+            raise
+        except FsApiError as err:
+            raise ProvisioningError(f"Failed to start Wi-Fi scan: {err}") from err
+
+        # Wait briefly for the speaker to complete the wireless scan.
+        elapsed = 0.0
+        initial_pause = min(1.5, wait_seconds)
+        if initial_pause > 0:
+            await asyncio.sleep(initial_pause)
+            elapsed += initial_pause
+        while elapsed < wait_seconds:
+            state = await self.api.get_optional(NODE_WLAN_SCAN)
+            if state is not None and state == 0:
+                break
+            step = min(0.5, wait_seconds - elapsed)
+            await asyncio.sleep(step)
+            elapsed += step
+
+        return await self._read_scan_list()
+
+    async def _read_scan_list(self) -> list[dict[str, Any]]:
+        """Read and normalize the speaker's current ``sys.net.wlan.scanList``."""
+        try:
+            raw_items = await self.api.get_list(NODE_WLAN_SCAN_LIST, max_items=50)
+        except (FsApiAuthError, FsApiConnectionError):
+            raise
+        except FsApiError as err:
+            raise ProvisioningError(f"Failed to read Wi-Fi scan list: {err}") from err
+
+        best_by_ssid: dict[str, dict[str, Any]] = {}
+        for key, fields in raw_items:
+            ssid = str(fields.get("ssid") or fields.get("SSID") or "").strip()
+            if not ssid:
+                continue
+            raw_rssi = fields.get("rssi")
+            if raw_rssi is None:
+                raw_rssi = fields.get("signal")
+            rssi = raw_rssi if isinstance(raw_rssi, int) else None
+            entry: dict[str, Any] = {
+                "key": key,
+                "ssid": ssid,
+                "rssi": rssi,
+                "security": _format_security(fields),
+            }
+            existing = best_by_ssid.get(ssid)
+            if existing is None or (
+                rssi is not None
+                and (existing["rssi"] is None or rssi > existing["rssi"])
+            ):
+                best_by_ssid[ssid] = entry
+
+        return sorted(
+            best_by_ssid.values(),
+            key=lambda item: (
+                item["rssi"] is None,
+                -(item["rssi"] or 0),
+                item["ssid"].casefold(),
+            ),
+        )
+
+    async def configure_wifi(
+        self,
+        ssid: str,
+        passphrase: str,
+        friendly_name: str | None = None,
+    ) -> None:
+        """Select the target SSID, send encrypted credentials, and commit changes."""
+        target_ssid = ssid.strip()
+        if not target_ssid:
+            raise ProvisioningError("Wi-Fi network name (SSID) cannot be empty")
+
+        networks = await self._read_scan_list()
+        match = next((net for net in networks if net["ssid"] == target_ssid), None)
+        if match is None:
+            networks = await self.scan_networks()
+            match = next((net for net in networks if net["ssid"] == target_ssid), None)
+        if match is None:
+            raise ProvisioningError(
+                f"Wi-Fi network '{target_ssid}' was not found in the speaker's scan list"
+            )
+
+        try:
+            await self.api.set(NODE_WLAN_SELECT_AP, match["key"])
+
+            if passphrase:
+                public_key = await self.api.get(NODE_RSA_PUBLIC_KEY)
+                if not isinstance(public_key, str) or not public_key.strip():
+                    raise ProvisioningError(
+                        "Speaker did not provide an RSA public key for passphrase encryption"
+                    )
+                encrypted = encrypt_passphrase(public_key, passphrase)
+                await self.api.set(NODE_WLAN_SET_PASSPHRASE, encrypted)
+
+            if friendly_name and friendly_name.strip():
+                await self.api.set(NODE_FRIENDLY_NAME, friendly_name.strip())
+        except (FsApiAuthError, FsApiConnectionError, ProvisioningError):
+            raise
+        except FsApiError as err:
+            raise ProvisioningError(f"Speaker rejected Wi-Fi configuration: {err}") from err
+
+        try:
+            await self.api.set(NODE_NET_COMMIT_CHANGES, 1)
+        except FsApiConnectionError:
+            # Expected: the speaker drops its setup AP immediately as it switches networks.
+            _LOGGER.debug(
+                "Connection closed while committing Wi-Fi settings for '%s'; speaker is switching networks",
+                target_ssid,
+            )
+        except FsApiAuthError:
+            raise
+        except FsApiError as err:
+            raise ProvisioningError(f"Failed to commit Wi-Fi settings: {err}") from err
