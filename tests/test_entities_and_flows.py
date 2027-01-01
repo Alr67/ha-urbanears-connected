@@ -149,8 +149,8 @@ async def test_media_player_controls_eq_and_browsing(hass, config_entry, coordin
 
 
 async def test_numbers_bass_treble_and_led(hass, config_entry, coordinator, fake_speaker):
-    """Bass & Treble sliders are available only when My EQ is active; LED is always available."""
-    # Start on Rock preset -> Bass/Treble unavailable, LED stays available.
+    """Bass & Treble stay usable on any preset; moving one switches to My EQ."""
+    # Start on Rock preset -> sliders still available so they can switch to My EQ.
     fake_speaker.nodes[f"netRemote.{NODE_EQ_PRESET}"] = 4
     await coordinator.async_refresh()
 
@@ -158,8 +158,8 @@ async def test_numbers_bass_treble_and_led(hass, config_entry, coordinator, fake
     await setup_numbers(hass, config_entry, entities.extend)
     by_key = {e._attr_translation_key: e for e in entities}
     assert set(by_key) == {"bass", "treble", "led_brightness"}
-    assert by_key["bass"].available is False
-    assert by_key["treble"].available is False
+    assert by_key["bass"].available is True
+    assert by_key["treble"].available is True
     assert by_key["led_brightness"].available is True
 
     await by_key["bass"].async_set_native_value(4)
@@ -308,3 +308,50 @@ async def test_config_flow_discovers_speakers_and_falls_back(hass, monkeypatch):
     res2 = await flow2.async_step_user()
     assert res2["type"] == "form"
     assert res2["step_id"] == "manual"
+
+
+
+async def test_join_picks_leader_playing_first_then_best_wifi():
+    """A speaker playing its own source keeps leading; otherwise the best Wi-Fi leads."""
+    from types import SimpleNamespace
+
+    from custom_components.urbanears_speaker.const import (
+        NODE_MODE,
+        NODE_PLAY_STATUS,
+        NODE_RSSI,
+    )
+    from custom_components.urbanears_speaker.media_player import UrbanearsMediaPlayer
+
+    modes = (
+        SimpleNamespace(key=2, selectable=False),  # Multiroom
+        SimpleNamespace(key=5, selectable=True),  # Internet Radio
+        SimpleNamespace(key=7, selectable=False),  # Standby
+    )
+
+    class _Coord:
+        def __init__(self, rssi, mode=7, status=0):
+            self.values = {NODE_RSSI: rssi, NODE_MODE: mode, NODE_PLAY_STATUS: status}
+            self.api = SimpleNamespace(get_optional=self._get)
+            self.info = SimpleNamespace(modes=modes)
+
+        async def _get(self, node):
+            return self.values[node]
+
+        async def async_run(self, call, refresh=True):
+            return await call()
+
+        def int_value(self, node):
+            return None
+
+    pick = UrbanearsMediaPlayer._async_pick_leader
+    requested, weak, strong, unknown = _Coord(30), _Coord(17), _Coord(37), _Coord(None)
+    assert await pick([requested, weak, strong, unknown]) is strong
+    assert await pick([requested, _Coord(30), weak]) is requested
+    assert await pick([unknown, weak]) is weak
+
+    # Weak speaker playing radio keeps leading over a stronger idle one.
+    playing_weak = _Coord(17, mode=5, status=2)
+    assert await pick([strong, playing_weak]) is playing_weak
+    # A group member "playing" in Multiroom mode is not a source of its own.
+    member = _Coord(17, mode=2, status=2)
+    assert await pick([member, strong]) is strong

@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 import pytest
 
-from custom_components.urbanears_speaker import fsapi as fsapi_mod
+from urbanears_connected import fsapi as fsapi_mod
 from custom_components.urbanears_speaker.const import (
     NODE_EQ_PRESET,
     NODE_EQ_PRESETS,
@@ -352,3 +352,25 @@ async def test_unreachable_speaker_raises_connection_error() -> None:
         )
         with pytest.raises(FsApiConnectionError):
             await dead_api.get(NODE_POWER)
+
+
+async def test_list_retries_fs_timeout_while_directory_loads(
+    api: UrbanearsApi, fake_speaker: FakeSpeaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page answered FS_TIMEOUT (radio batch still downloading) is retried."""
+    monkeypatch.setattr(fsapi_mod, "LIST_TIMEOUT_RETRY_DELAY", 0)
+    fake_speaker.list_timeouts[("netRemote.sys.caps.eqPresets", 2)] = 2
+    items = await api.get_list(NODE_EQ_PRESETS, max_items=3)
+    assert len(items) == 9
+    retried = [c for c in fake_speaker.list_calls if c[:2] == ("netRemote.sys.caps.eqPresets", 2)]
+    assert len(retried) == 3
+
+
+async def test_presets_readable_outside_radio_mode(
+    api: UrbanearsApi, fake_speaker: FakeSpeaker
+) -> None:
+    """Outside Internet Radio nav.status is 3, yet presets (and artwork) still load."""
+    fake_speaker.nodes["netRemote.nav.status"] = 3
+    presets = await api.get_presets()
+    assert presets[0]["name"]
+    assert presets[0]["artwork"] == "http://192.0.2.10/bbc6.png"

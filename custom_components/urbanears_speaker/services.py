@@ -27,6 +27,21 @@ try:
 except ImportError:  # pragma: no cover - lightweight test stub fallback
     ENTITY_MATCH_ALL = "all"
 
+try:  # Home Assistant 2025.9+ moved target resolution to helpers.target.
+    from homeassistant.helpers.target import (
+        TargetSelection,
+        async_extract_referenced_entity_ids as _extract_from_target,
+    )
+
+    def _extract_referenced_entity_ids(hass: HomeAssistant, call: ServiceCall) -> Any:
+        return _extract_from_target(hass, TargetSelection(call.data))
+
+except ImportError:  # pragma: no cover - older Home Assistant releases
+
+    def _extract_referenced_entity_ids(hass: HomeAssistant, call: ServiceCall) -> Any:
+        return service_helper.async_extract_referenced_entity_ids(hass, call)
+
+
 from .const import DOMAIN, NODE_FRIENDLY_NAME, PRESET_SLOTS
 from .coordinator import UrbanearsCoordinator
 from .crash_reports import redact_private
@@ -87,7 +102,7 @@ def _resolve_targets(
     ):
         return _resolve_all_loaded_targets(hass)
 
-    selected = service_helper.async_extract_referenced_entity_ids(hass, call)
+    selected = _extract_referenced_entity_ids(hass, call)
     entity_ids = list(
         dict.fromkeys([*selected.referenced, *selected.indirectly_referenced])
     )

@@ -28,7 +28,9 @@ from .const import (
     GROUP_ROLE_NAMES,
     GROUP_SOLO,
     HEALTH_REFRESH_SECONDS,
+    MODE_AUDSYNC,
     MODE_BLUETOOTH,
+    MODE_RADIO,
     MODE_STANDBY,
     NODE_BT_DISCOVERABLE,
     NODE_COLOR_PRODUCT,
@@ -224,6 +226,8 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         self._last_preset_refresh: float | None = None
         self._last_health_refresh: float | None = None
         self._was_on: bool = False
+        # Last remotely selectable source (Radio, Spotify, AUX...) this speaker played.
+        self.last_source_mode_id: str | None = None
         self._prev_uptime_seconds: int | None = None
         self._last_friendly_name: str = entry.title
         self._group_lock = asyncio.Lock()
@@ -385,6 +389,12 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
                     device = get_device(identifiers={(DOMAIN, self.info.radio_id)})
                     if device is not None and getattr(device, "name", None) != new_name:
                         update_device(device.id, name=new_name)
+
+        mode_key = data.get(NODE_MODE)
+        for mode in self.info.modes:
+            if mode.key == mode_key and mode.selectable:
+                self.last_source_mode_id = mode.id
+                break
 
         now = time.monotonic()
         is_on = data.get(NODE_POWER) == 1
@@ -794,6 +804,9 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
 
     async def _async_set_multi_unlocked(self, multi: bool) -> None:
         current = await self.async_read_group_role()
+        _LOGGER.debug(
+            "%s: set multiroom %s (role=%s)", self.info.friendly_name, multi, current
+        )
         if current is not None:
             is_grouped = current != GROUP_SOLO
             if is_grouped == multi:
@@ -811,22 +824,102 @@ class UrbanearsCoordinator(DataUpdateCoordinator[dict[str, FsValue]]):
         async with self._group_lock:
             await self._async_set_multi_unlocked(multi)
 
-    async def async_lead_group(self) -> None:
-        """Ensure this speaker becomes the Multiroom group leader."""
+    async def _async_live_source_mode(self) -> ModeInfo | None:
+        """Return the live mode if it is a real, selectable source (not Multiroom/Standby)."""
+        key = await self.api.get_optional(NODE_MODE)
+        for mode in self.info.modes:
+            if mode.key == key:
+                return mode if mode.selectable else None
+        return None
+
+    def _fallback_source_mode_id(self) -> str | None:
+        if self.last_source_mode_id and self.find_mode_by_id(self.last_source_mode_id):
+            return self.last_source_mode_id
+        selectable = [mode for mode in self.info.modes if mode.selectable]
+        for mode in selectable:
+            if mode.id == MODE_RADIO:
+                return mode.id
+        return selectable[0].id if selectable else None
+
+    async def async_lead_group(self, source_mode_id: str | None = None) -> None:
+        """Ensure this speaker becomes the Multiroom group leader.
+
+        Firmware 1.3.26 only keeps a leader that plays a real source: a speaker still
+        in Multiroom (Audsync) mode loses leadership to the next speaker that joins.
+        So the leader first gets a source: `source_mode_id` (what the group played),
+        else the last source it played itself.
+        """
         async with self._group_lock:
-            role = await self.async_read_group_role()
-            if role == GROUP_LEADER:
-                return
-            if role != GROUP_SOLO:
-                await self._async_set_multi_unlocked(False)
-                await asyncio.sleep(0.5)
-            await self.api.set(NODE_GROUP_SINGLE, 1)
-            predicate = lambda r: r == GROUP_LEADER
-            final_role = await self._async_wait_group_role(predicate, timeout=6.0)
-            if not predicate(final_role):
-                raise HomeAssistantError(
-                    "Speaker did not finish changing multiroom group state"
+            for attempt in range(2):
+                if await self._async_try_lead_group(source_mode_id):
+                    return
+                _LOGGER.debug(
+                    "%s: leadership did not hold (attempt %s)",
+                    self.info.friendly_name,
+                    attempt + 1,
                 )
+            raise HomeAssistantError(
+                "Speaker did not finish changing multiroom group state"
+            )
+
+    async def _async_wait_mode_settled(self, *, timeout: float = 4.0) -> int | None:
+        """Wait until the mode reads the same twice in a row and is not Multiroom.
+
+        Leaving a group finishes asynchronously: a former member drops to Standby
+        about a second later. Changing the source before that gets undone.
+        """
+        audsync = self.find_mode_by_id(MODE_AUDSYNC)
+        deadline = time.monotonic() + timeout
+        previous = await self.api.get_optional(NODE_MODE)
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            current = await self.api.get_optional(NODE_MODE)
+            if current == previous and (audsync is None or current != audsync.key):
+                return current
+            previous = current
+        return previous
+
+    async def _async_try_lead_group(self, source_mode_id: str | None) -> bool:
+        role = await self.async_read_group_role()
+        source = await self._async_live_source_mode()
+        _LOGGER.debug(
+            "%s: lead group (role=%s, source=%s, carry=%s)",
+            self.info.friendly_name,
+            role,
+            source.id if source else None,
+            source_mode_id,
+        )
+        # The leader plays what the group should keep playing (source_mode_id).
+        wanted_source = (
+            source_mode_id if self.find_mode_by_id(source_mode_id or "") else None
+        )
+        if role == GROUP_LEADER and source is not None:
+            if wanted_source is None or source.id == wanted_source:
+                return True
+        if role != GROUP_SOLO:
+            await self._async_set_multi_unlocked(False)
+            await self._async_wait_mode_settled()
+            source = await self._async_live_source_mode()
+        if source is None or (wanted_source and source.id != wanted_source):
+            wanted = wanted_source or self._fallback_source_mode_id()
+            if wanted is None:
+                raise HomeAssistantError(
+                    "Speaker has no source that can lead a multiroom group"
+                )
+            await self.async_activate_mode(wanted)
+            await self._async_wait_mode_settled()
+        await self.api.set(NODE_GROUP_SINGLE, 1)
+        role = await self._async_wait_group_role(
+            lambda r: r == GROUP_LEADER, timeout=6.0
+        )
+        if role != GROUP_LEADER:
+            return False
+        # Confirm the role holds before members are added.
+        await asyncio.sleep(1.0)
+        return (
+            await self.async_read_group_role() == GROUP_LEADER
+            and await self._async_live_source_mode() is not None
+        )
 
     async def async_run_diagnostics(self, *, force: bool = True) -> dict[str, Any]:
         """Run crash report & Wi-Fi diagnostics now and notify all entities."""

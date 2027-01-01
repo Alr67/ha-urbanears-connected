@@ -10,6 +10,7 @@ on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   tests:
@@ -22,7 +23,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest pytest-asyncio aiohttp defusedxml yarl cryptography voluptuous
+          pip install pytest pytest-asyncio aiohttp cryptography voluptuous "urbanears-connected==0.2.0"
       - name: Run pytest
         run: pytest -v
 

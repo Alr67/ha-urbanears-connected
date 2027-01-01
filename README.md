@@ -29,8 +29,8 @@ Urbanears discontinued the official mobile app years ago, leaving owners unable 
 | --- | --- | --- |
 | `media_player` | **Speaker Media Player** | Power/standby, volume & mute, play/pause/stop/next/previous, shuffle & repeat, source selection (**Spotify**, **Internet Radio**, **Bluetooth**, **AUX**, **Google Cast**, **AirPlay**, **Multiroom**), artwork & metadata, **Internet Radio directory browsing & station search**, and native multiroom `media_player.join` / `media_player.unjoin`. |
 | `select` | **Equalizer** | Switch between all built-in EQ presets reported by the speaker plus `My EQ`. |
-| `number` | **Equalizer: Bass** & **Equalizer: Treble** | Fine-tune the two custom `My EQ` bands directly (enabled when `My EQ` is selected). |
-| `number` | **LED brightness** | Control the front-panel LED indicator brightness (`0` to max steps) for night-mode automations. |
+| `number` | **Equalizer: Bass** & **Equalizer: Treble** | Fine-tune the two custom `My EQ` bands; moving a slider switches the speaker to `My EQ`. On other presets they show that preset's bass and treble. |
+| `number` | **LED brightness** | Control the front-panel LED brightness for night-mode automations. Only on firmware that exposes it (not 1.3.26). |
 | `select` / `button` | **Preset**, **Preset: Slot**, **Preset: Save current**, **Preset: Delete** | Recall, save, or clear any of the **7 hardware preset slots** (`1`–`7`) directly from the device page or via the `urbanears_speaker.save_preset`, `play_preset`, and `delete_preset` actions. |
 | `button` | **Bluetooth pairing** | Switches the speaker to Bluetooth and enters discoverable pairing mode directly over FSAPI — useful both for pairing new devices and recovering a stuck Bluetooth state without power-cycling. |
 | `sensor` | **Multiroom role** | Reports the speaker's live Solo/Multi state (`Solo`, `Member`, `Leader`) along with visible peer speakers. |
@@ -114,7 +114,7 @@ Click **Configure** on any speaker entry under **Settings → Devices & Services
 
 ### Multiroom Grouping (`media_player.join` / `unjoin`)
 
-Group your Stammen speaker with your Baggen speaker as leader:
+Group your Baggen and Stammen speakers:
 
 ```yaml
 action: media_player.join
@@ -132,6 +132,21 @@ action: media_player.unjoin
 target:
   entity_id: media_player.stammen_kitchen
 ```
+
+How multiroom behaves on firmware 1.3.26 (tested on real Baggen and Stammen speakers):
+
+- There is one group per network. The leader plays a real source (Spotify, Internet Radio, AUX, Bluetooth); members show the source **Multiroom** and play in sync.
+- `join` picks the leader among the targeted speaker and `group_members`:
+  1. A speaker already playing its own source keeps the lead, so playback is not interrupted.
+  2. Otherwise the speaker with the strongest Wi-Fi signal leads (it streams to the others).
+  3. On a tie, the targeted speaker leads.
+- The leader plays the targeted speaker's source, or the old group's source if the targeted speaker had none. The station or Spotify session itself does not move; if the leader changed, start playback again on it.
+- Waking a grouped speaker or starting playback on it makes that speaker the leader.
+- `unjoin` on a member sends it to standby. `unjoin` on the leader dissolves the group.
+- Volume is per speaker. Browse and search the radio directory on the leader; members cannot browse while grouped.
+
+> [!NOTE]
+> Home Assistant's built-in **Google Cast** integration also discovers these speakers, so each speaker can appear twice (for example `media_player.kitchen_speaker` from Cast and `media_player.kitchen_speaker_2` from this integration). Use this integration's entity for control; the Cast entity is only useful for casting to the speaker. You can ignore the Cast discovery or disable its entity.
 
 ### Saving, Playing, and Deleting Presets (Slots 1–7)
 
@@ -190,6 +205,9 @@ response_variable: speaker_health
 ```
 
 ### Night-Mode LED Dimming Automation
+
+> [!NOTE]
+> The LED brightness entity is only created when the speaker's firmware exposes `platform.OEM.ledIntensity`. Baggen and Stammen speakers on firmware 1.3.26 do not, so this example applies only to firmware that does.
 
 Automatically turn off the front-panel LEDs at bedtime and restore them in the morning (valid range is `0`–`10` across the speaker's device brightness steps):
 

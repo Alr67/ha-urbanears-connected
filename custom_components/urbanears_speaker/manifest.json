@@ -22,7 +22,7 @@
     "custom_components.urbanears_speaker"
   ],
   "requirements": [
-    "defusedxml>=0.7.1"
+    "urbanears-connected==0.2.0"
   ],
   "ssdp": [
     {

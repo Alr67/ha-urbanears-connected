@@ -41,6 +41,8 @@ from .browse_media import (
     async_search_speaker_media,
 )
 from .const import (
+    NODE_MODE,
+    NODE_RSSI,
     DOMAIN,
     GROUP_LEADER,
     GROUP_SOLO,
@@ -62,6 +64,7 @@ from .const import (
     NODE_VOLUME,
     SIGNAL_GROUP_CHANGED,
 )
+from .fsapi import FsValue
 from .coordinator import UrbanearsConfigEntry, UrbanearsCoordinator
 from .entity import UrbanearsEntity
 
@@ -84,6 +87,12 @@ PLAY_STATUS_PAUSED = 3
 PLAY_STATUS_REBUFFERING = 4
 PLAY_STATUS_ERROR = 5
 PLAY_STATUS_STOPPED = 6
+_ACTIVE_PLAY_STATUSES = (
+    PLAY_STATUS_PLAYING,
+    PLAY_STATUS_BUFFERING,
+    PLAY_STATUS_REBUFFERING,
+)
+_HALTED_PLAY_STATUSES = (PLAY_STATUS_PAUSED, PLAY_STATUS_IDLE, PLAY_STATUS_STOPPED)
 
 _SEARCH_MEDIA_FEATURE: MediaPlayerEntityFeature = getattr(
     MediaPlayerEntityFeature, "SEARCH_MEDIA", MediaPlayerEntityFeature(0)
@@ -498,16 +507,32 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         """Select an equalizer preset."""
         await self.coordinator.async_set_eq_preset(sound_mode)
 
+    async def _async_live_play_status(self) -> int | None:
+        status = await self.coordinator.async_run(
+            lambda: self.coordinator.api.get_optional(NODE_PLAY_STATUS),
+            refresh=False,
+        )
+        return status if isinstance(status, int) else None
+
+    # Firmware 1.3.26 treats play.control as a toggle on Internet Radio (both Play and
+    # Stop flip playing <-> stopped), so only send a command when it changes something.
+
     async def async_media_play(self) -> None:
-        """Send Play command."""
+        """Send Play command unless already playing."""
+        if await self._async_live_play_status() in _ACTIVE_PLAY_STATUSES:
+            return
         await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_PLAY)
 
     async def async_media_pause(self) -> None:
-        """Send Pause command."""
+        """Send Pause command unless nothing is playing."""
+        if await self._async_live_play_status() in _HALTED_PLAY_STATUSES:
+            return
         await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_PAUSE)
 
     async def async_media_stop(self) -> None:
-        """Send Stop command."""
+        """Send Stop command unless already stopped."""
+        if await self._async_live_play_status() in (PLAY_STATUS_IDLE, PLAY_STATUS_STOPPED):
+            return
         await self.coordinator.async_set(NODE_PLAY_CONTROL, CONTROL_STOP)
 
     async def async_media_next_track(self) -> None:
@@ -570,17 +595,42 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
         if not targets:
             return
 
-        # If this speaker is not already the group leader, clear any existing group
-        # first so this speaker reliably becomes the leader (first to join leads).
-        my_role = await self.coordinator.async_run(
-            self.coordinator.async_read_group_role, refresh=False
+        # The group keeps playing what the requested speaker plays, else what the
+        # current group leader plays.
+        carry_source: str | None = None
+        own_mode = self.coordinator.current_mode
+        if own_mode is not None and own_mode.selectable:
+            carry_source = own_mode.id
+        else:
+            for coord in self._loaded_coordinators():
+                mode = coord.current_mode
+                if (
+                    coord.group_role == GROUP_LEADER
+                    and mode is not None
+                    and mode.selectable
+                    and self.coordinator.find_mode_by_id(mode.id) is not None
+                ):
+                    carry_source = mode.id
+                    break
+
+        # A speaker already playing keeps leading; otherwise the best Wi-Fi leads.
+        leader = await self._async_pick_leader([self.coordinator, *targets])
+        members = [c for c in (self.coordinator, *targets) if c is not leader]
+        _LOGGER.debug(
+            "Forming multiroom group led by %s with %s",
+            leader.info.friendly_name,
+            ", ".join(m.info.friendly_name for m in members),
         )
-        my_group_id: str | None = None
-        if my_role == GROUP_LEADER:
-            my_group_id = await self._async_read_group_id(self.coordinator)
+
+        # If the leader is not already the group leader, clear any existing group
+        # first so it reliably becomes the leader (first to join leads).
+        leader_role = await leader.async_run(leader.async_read_group_role, refresh=False)
+        leader_group_id: str | None = None
+        if leader_role == GROUP_LEADER:
+            leader_group_id = await self._async_read_group_id(leader)
         else:
             for other in self._loaded_coordinators():
-                if other is self.coordinator:
+                if other is leader:
                     continue
                 try:
                     other_role = await other.async_run(
@@ -589,7 +639,7 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
                     if other_role is not None and other_role != GROUP_SOLO:
                         await other.async_run(lambda o=other: o.async_set_multi(False))
                 except HomeAssistantError as err:
-                    if other in targets:
+                    if other in members:
                         raise
                     _LOGGER.warning(
                         "Ignoring unreachable peer %s while forming multiroom group: %s",
@@ -597,9 +647,9 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
                         err,
                     )
 
-        await self.coordinator.async_run(self.coordinator.async_lead_group)
-        for member in targets:
-            if my_role == GROUP_LEADER:
+        await leader.async_run(lambda: leader.async_lead_group(carry_source))
+        for member in members:
+            if leader_role == GROUP_LEADER:
                 target_role = await member.async_run(
                     member.async_read_group_role, refresh=False
                 )
@@ -609,7 +659,10 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
                     and target_role != GROUP_SOLO
                     and (
                         target_role == GROUP_LEADER
-                        or (bool(my_group_id or target_gid) and target_gid != my_group_id)
+                        or (
+                            bool(leader_group_id or target_gid)
+                            and target_gid != leader_group_id
+                        )
                     )
                 )
                 if in_other_group:
@@ -618,8 +671,53 @@ class UrbanearsMediaPlayer(UrbanearsEntity, MediaPlayerEntity):
                     )
             await member.async_run(lambda m=member: m.async_set_multi(True))
 
+        for coord in (leader, *members):
+            if coord is not self.coordinator:
+                await coord.async_request_refresh()
         await self.coordinator.async_request_refresh()
         async_dispatcher_send(self.hass, SIGNAL_GROUP_CHANGED)
+
+    @staticmethod
+    async def _async_pick_leader(
+        candidates: list[UrbanearsCoordinator],
+    ) -> UrbanearsCoordinator:
+        """Pick the multiroom leader.
+
+        1. A speaker already playing its own source (Spotify, radio, AUX,
+           Bluetooth) keeps leading: the stream, the Spotify session, a paired
+           phone or a plugged-in cable belong to that speaker and cannot move.
+        2. Otherwise the speaker with the strongest Wi-Fi leads, because the
+           leader streams to every member.
+        Ties keep the earlier candidate (the requested speaker). Speakers whose
+        signal cannot be read rank last.
+        """
+
+        async def _read(coord: UrbanearsCoordinator, node: str) -> FsValue:
+            try:
+                return await coord.async_run(
+                    lambda: coord.api.get_optional(node), refresh=False
+                )
+            except HomeAssistantError:
+                return None
+
+        best: UrbanearsCoordinator | None = None
+        best_rank: tuple[int, int] = (-1, -1)
+        for coord in candidates:
+            mode_key = await _read(coord, NODE_MODE)
+            own_source = any(
+                mode.key == mode_key and mode.selectable for mode in coord.info.modes
+            )
+            playing = (
+                own_source
+                and await _read(coord, NODE_PLAY_STATUS) in _ACTIVE_PLAY_STATUSES
+            )
+            raw = await _read(coord, NODE_RSSI)
+            signal = raw if isinstance(raw, int) else coord.int_value(NODE_RSSI)
+            rank = (int(playing), signal if isinstance(signal, int) else -1)
+            if best is None or rank > best_rank:
+                best, best_rank = coord, rank
+        assert best is not None
+        return best
 
     async def async_unjoin_player(self) -> None:
         """Remove this speaker from its multiroom group (dissolving it if leader)."""

@@ -346,27 +346,28 @@ class FakeSpeaker:
             ],
         }
 
+        self.list_timeouts: dict[tuple[str, int], int] = {}
         # Presets (slots 0..6 for presets 1..7)
         self.presets: dict[int, dict[str, Any]] = {
             0: {
                 "name": "BBC Radio 6 Music",
                 "type": "IR",
-                "artworkUrl": "http://192.0.2.10/bbc6.png",
+                "artworkurl": "http://192.0.2.10/bbc6.png",
             },
             1: {
                 "name": "FIP Radio",
                 "type": "IR",
-                "artworkUrl": "http://192.0.2.10/fip.png",
+                "artworkurl": "http://192.0.2.10/fip.png",
             },
             2: {
                 "name": "KEXP 90.3 FM",
                 "type": "IR",
-                "artworkUrl": "",
+                "artworkurl": "",
             },
-            3: {"name": "", "type": "", "artworkUrl": ""},
-            4: {"name": "", "type": "", "artworkUrl": ""},
-            5: {"name": "", "type": "", "artworkUrl": ""},
-            6: {"name": "", "type": "", "artworkUrl": ""},
+            3: {"name": "", "type": "", "artworkurl": ""},
+            4: {"name": "", "type": "", "artworkurl": ""},
+            5: {"name": "", "type": "", "artworkurl": ""},
+            6: {"name": "", "type": "", "artworkurl": ""},
         }
 
         # Radio directory state
@@ -443,7 +444,7 @@ class FakeSpeaker:
             for idx, item in enumerate(items):
                 fields: dict[str, Any] = {"name": item.name, "type": item.item_type}
                 if item.artwork:
-                    fields["artworkUrl"] = item.artwork
+                    fields["artworkurl"] = item.artwork
                 result.append((idx, fields))
             return result
         if node in self.lists:
@@ -577,7 +578,7 @@ class FakeSpeaker:
                 return "FS_FAIL"
             self.nodes["netRemote.nav.preset.currentPreset"] = slot
             self.nodes["netRemote.play.info.name"] = preset["name"]
-            self.nodes["netRemote.play.info.graphicUri"] = preset.get("artworkUrl", "")
+            self.nodes["netRemote.play.info.graphicUri"] = preset.get("artworkurl", "")
             self.nodes["netRemote.play.status"] = 2
             return "FS_OK"
 
@@ -588,7 +589,7 @@ class FakeSpeaker:
             self.presets[slot] = {
                 "name": str(self.nodes.get("netRemote.play.info.name") or "Station"),
                 "type": "IR",
-                "artworkUrl": str(self.nodes.get("netRemote.play.info.graphicUri") or ""),
+                "artworkurl": str(self.nodes.get("netRemote.play.info.graphicUri") or ""),
             }
             self.nodes["netRemote.play.addPreset"] = slot
             self.nodes["netRemote.play.addPresetStatus"] = 1
@@ -598,7 +599,7 @@ class FakeSpeaker:
             slot = int(raw_value)
             if not 0 <= slot <= 6:
                 return "FS_FAIL"
-            self.presets[slot] = {"name": "", "type": "", "artworkUrl": ""}
+            self.presets[slot] = {"name": "", "type": "", "artworkurl": ""}
             return "FS_OK"
 
         if node == "netRemote.sys.net.wlan.scan":
@@ -706,6 +707,13 @@ class FakeSpeaker:
         start_key = int(request.match_info["start_key"])
         max_items = int(request.query.get("maxItems", "100"))
         self.list_calls.append((node, start_key, max_items))
+        # Real speakers answer FS_TIMEOUT while the next radio batch downloads.
+        if self.list_timeouts.get((node, start_key), 0) > 0:
+            self.list_timeouts[(node, start_key)] -= 1
+            return web.Response(
+                text="<fsapiResponse><status>FS_TIMEOUT</status></fsapiResponse>",
+                content_type="text/xml",
+            )
 
         all_items = self._get_list_items(node)
         if all_items is None:
