@@ -19,12 +19,12 @@
         "description": "No unconfigured speakers were automatically discovered on this subnet. Enter the speaker's local IP address or hostname and PIN, or enable Wi-Fi provisioning for a new speaker.",
         "data": {
           "host": "Host",
-          "pin": "PIN",
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data::pin%]",
           "provision": "Set up a new speaker over Wi-Fi"
         },
         "data_description": {
           "host": "Local IP address (for example, 192.0.2.10) or hostname of the speaker.",
-          "pin": "Local FSAPI PIN of the speaker (default: 1234).",
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data_description::pin%]",
           "provision": "Open the Wi-Fi setup wizard for a speaker broadcasting its setup access point."
         }
       },
@@ -32,32 +32,32 @@
         "title": "Confirm Urbanears speaker",
         "description": "Do you want to add **{name}** ({model}, `{host}`) to Home Assistant?",
         "data": {
-          "pin": "PIN"
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data::pin%]"
         },
         "data_description": {
-          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data_description::pin%]"
         }
       },
       "reconfigure": {
         "title": "Reconfigure Urbanears speaker",
         "description": "Update the local IP address, hostname, or PIN for **{name}**.",
         "data": {
-          "host": "Host",
-          "pin": "PIN"
+          "host": "[%key:component::urbanears_speaker::config::step::manual::data::host%]",
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data::pin%]"
         },
         "data_description": {
           "host": "Local IP address or hostname of the speaker.",
-          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data_description::pin%]"
         }
       },
       "reauth_confirm": {
         "title": "Re-authenticate Urbanears speaker",
         "description": "The PIN for **{name}** (`{host}`) was rejected. Enter the updated FSAPI PIN.",
         "data": {
-          "pin": "PIN"
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data::pin%]"
         },
         "data_description": {
-          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data_description::pin%]"
         }
       },
       "provision": {
@@ -65,11 +65,11 @@
         "description": "Connect your device to the speaker's setup Wi-Fi network, then enter the speaker's setup IP address and PIN to scan for available Wi-Fi networks.",
         "data": {
           "host": "Setup host",
-          "pin": "PIN"
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data::pin%]"
         },
         "data_description": {
           "host": "IP address of the speaker while in Wi-Fi setup mode.",
-          "pin": "Local FSAPI PIN of the speaker (default: 1234)."
+          "pin": "[%key:component::urbanears_speaker::config::step::user::data_description::pin%]"
         }
       },
       "provision_wifi": {

@@ -5,6 +5,9 @@
     "ssdp",
     "zeroconf"
   ],
+  "categories": [
+    "media_entertainment.speakers_audio"
+  ],
   "codeowners": [
     "@Alr67"
   ],
